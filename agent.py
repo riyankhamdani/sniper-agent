@@ -45,9 +45,23 @@ EXCLUDE_ROLES_REGEX = re.compile(
     r"(?:\b(?:business development|sales|account"
     r" executive|marketing|recruiter|product"
     r" manager|frontend|react|mobile|ios|android|designer|ui/ux|commission-only|equity"
-    r" only|unpaid|forward deployed|solutions engineer|customer engineer|field engineer)\b|"
+    r" only|unpaid|volunteer|intern|internship|forward deployed|solutions engineer|customer engineer|field engineer)\b|"
     r"\b\d+\+\s+(?:devops|tech|remote)\s+jobs\b|"
     r"\bjobs\s+that\s+opened\b)",
+    re.IGNORECASE,
+)
+
+# Blacklist postingan pencari kerja (Reverse Job Search) & bounty tidak bernilai
+NOISE_LISTING_REGEX = re.compile(
+    r"(?:"
+    r"^\s*\[(?:seeking|for\s*hire)\]|"
+    r"\bfor\s+hire\b|"
+    r"\b\d{2}\s*[mf]\b.*\blooking\s+for\b|"
+    r"\blooking\s+for\s+(?:a\s+|an\s+)?(?:remote|it|devops|cloud|sysadmin|full[\s-]?time|part[\s-]?time|entry[\s-]?level|junior|senior)?\s*(?:position|role|job|opportunity|work)\b|"
+    r"\[\s*\$\s*0\s*\]|"
+    r"\$\s*[0-9](?:\.\d+)?\s*(?:site\s*credit|credit|bounty)?\b|"
+    r"\bsite\s*credit\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -96,7 +110,7 @@ AGENCY_EXCLUDE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Skill mapping profil CV Riyan Khamdani (diperluas agar menangkap lebih banyak proyek relevan)
+# Skill mapping profil CV Riyan Khamdani
 PROFILE_KEYWORDS = {
     "OpenShift / K8s": [
         "openshift",
@@ -188,14 +202,9 @@ def save_seen_urls(seen_urls: set):
         json.dump(urls_to_save, f, indent=2)
 
 
-def send_telegram_message(text: str) -> bool:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[!] TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum diset.")
-        return False
-
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN.strip()}/sendMessage"
+def _send_single_telegram_chunk(url: str, chat_id: str, text: str) -> bool:
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID.strip(),
+        "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
@@ -203,14 +212,64 @@ def send_telegram_message(text: str) -> bool:
     try:
         resp = requests.post(url, json=payload, timeout=15)
         if resp.status_code != 200:
-            print(f"[!] Gagal kirim HTML ({resp.text[:100]}), fallback teks biasa...")
+            print(f"[!] Gagal kirim HTML ({resp.text[:120]}), fallback teks biasa...")
             payload.pop("parse_mode")
-            payload["text"] = re.sub(r"<[^>]+>", "", text)
+            payload["text"] = re.sub(r"<[^>]+>", "", text)[:4000]
             resp = requests.post(url, json=payload, timeout=15)
+            if resp.status_code != 200:
+                print(f"[!] Fallback teks biasa gagal: {resp.text[:120]}")
         return resp.status_code == 200
     except Exception as e:
         print(f"[!] Error Telegram API: {e}")
         return False
+
+
+def send_telegram_messages(blocks: list[str], max_len: int = 3600) -> bool:
+    """Mengirim daftar blok pesan HTML ke Telegram dengan chunking aman < 4096 karakter."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[!] TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum diset.")
+        return False
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN.strip()}/sendMessage"
+    chat_id = TELEGRAM_CHAT_ID.strip()
+
+    chunks = []
+    current = ""
+
+    for block in blocks:
+        if len(block) > max_len:
+            if current.strip():
+                chunks.append(current.strip())
+                current = ""
+            # Potong blok raksasa per baris agar tetap di bawah limit
+            sub = ""
+            for line in block.splitlines(keepends=True):
+                if len(sub) + len(line) > max_len:
+                    chunks.append(sub.strip())
+                    sub = line
+                else:
+                    sub += line
+            if sub.strip():
+                chunks.append(sub.strip())
+            continue
+
+        if len(current) + len(block) > max_len:
+            chunks.append(current.strip())
+            current = block
+        else:
+            current += block
+
+    if current.strip():
+        chunks.append(current.strip())
+
+    all_ok = True
+    for idx, chunk in enumerate(chunks, 1):
+        if not _send_single_telegram_chunk(url, chat_id, chunk):
+            all_ok = False
+        if idx < len(chunks):
+            time.sleep(0.4)
+
+    return all_ok
 
 
 def extract_matched_skills(text: str) -> list:
@@ -229,6 +288,12 @@ def is_valid_gig(
     url: str = "",
 ) -> bool:
     combined_head = f"{header_or_title} {full_text[:1000]}"
+
+    # Buang postingan job seeker / $0 / site credit / intern / volunteer sejak dini
+    if NOISE_LISTING_REGEX.search(header_or_title) or NOISE_LISTING_REGEX.search(
+        full_text[:400]
+    ):
+        return False
 
     if (
         AGENCY_EXCLUDE_REGEX.search(url)
@@ -279,7 +344,6 @@ def is_valid_gig(
 def fetch_reddit_hiring_gigs() -> list:
     """Scout 1: Postingan [Hiring] Reddit (Arctic Shift -> PullPush -> Google News RSS)."""
     jobs = []
-    # Diperluas ke lebih banyak subreddit aktif pencari freelancer & DevOps
     subreddits = [
         "forhire",
         "freelance_forhire",
@@ -300,11 +364,11 @@ def fetch_reddit_hiring_gigs() -> list:
     ):
         if not item_url or item_url in seen_post_urls:
             return
-        lower_t = title.lower()
-        # Terima [hiring] atau [task] atau judul yang jelas mencari jasa (bukan [for hire])
-        if "[for hire]" in lower_t or "for hire" in lower_t[:15]:
+        if NOISE_LISTING_REGEX.search(title):
             return
-        if not any(tag in lower_t for tag in ["[hiring]", "[task]", "hiring", "looking for"]):
+
+        lower_t = title.lower()
+        if not any(tag in lower_t for tag in ["[hiring]", "[task]", "hiring"]):
             return
 
         is_freelance_sub = sub.lower() in ["forhire", "freelance_forhire", "hiring"]
@@ -331,7 +395,7 @@ def fetch_reddit_hiring_gigs() -> list:
         fetched = False
         errors = []
 
-        # JALUR 1: Arctic Shift API (limit dinaikkan ke 100)
+        # JALUR 1: Arctic Shift API
         try:
             as_url = (
                 "https://arctic-shift.photon-reddit.com/api/posts/search"
@@ -877,7 +941,7 @@ def fetch_workingnomads_contracts() -> list:
 
 
 def fetch_github_bounties_and_gigs() -> list:
-    """Scout 9 (BARU): Issue GitHub publik bertag bounty / paid / freelance di ekosistem Cloud/K8s/Terraform."""
+    """Scout 9: Issue GitHub publik bertag bounty / paid / freelance di ekosistem Cloud/K8s/Terraform."""
     jobs = []
     queries = [
         'is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops)',
@@ -903,6 +967,10 @@ def fetch_github_bounties_and_gigs() -> list:
                 body = str(item.get("body") or "")[:1500]
                 repo_url = str(item.get("repository_url") or "")
                 repo_name = "/".join(repo_url.split("/")[-2:]) if repo_url else "GitHub Repo"
+
+                # Abaikan task "Answer the X linked questions" yang biasanya kuis dokumentasi
+                if re.search(r"\banswer\s+the\s+\d+\s+linked\s+questions?\b", title, re.IGNORECASE):
+                    continue
 
                 if is_valid_gig(title, body, is_freelance_board=True, url=item_url):
                     matched = extract_matched_skills(f"{title} {body}")
@@ -996,20 +1064,23 @@ Source: {job['source']}
 URL: {job['url']}
 Details: {job.get('description', '')[:1200]}
 
+Hard Rejection Rules (MUST score 1-3 and approved: false):
+- Postings from job seekers ("Seeking...", "For hire", "Looking for a role").
+- Unpaid, volunteer, internship, $0 bounties, or trivial rewards like "$2 site credit" or non-cash store credits (minimum worthwhile cash/crypto bounty is $25 USD).
+- Pure documentation quizzes or trivial repository Q&A tasks that do not build real Cloud/DevOps/SRE engineering value.
+- Disguised rigid 40h/wk full-time employee role, link-farm/aggregator post, talent agency ad, hidden country restrictions (US/EU/UK only), or requires BYOK paid subscriptions.
+
 Scoring Criteria (1-10):
 - Give 8-10 IF:
-  1) Clearly a freelance, part-time, fractional, project-based, bounty, or async contract (<= 20 hrs/week) safe alongside a daytime full-time job.
+  1) Clearly a paid freelance, part-time, fractional, project-based, meaningful cash/crypto bounty (>= $25), or async contract (<= 20 hrs/week) safe alongside a daytime full-time job.
   2) Globally remote-friendly (open to APAC/Indonesia, async-first).
   3) Does NOT require paying out-of-pocket for AI subscriptions/API keys (no BYOK).
   4) Strong match with Cloud/K8s/Terraform/CI-CD/Linux/SRE/AI-infra.
 - Give 7 IF:
-  1) Legitimate direct-client B2B contract or flexible remote role where async/part-time arrangement can be pitched, even if hours aren't explicitly capped at 20/wk—as long as it does NOT demand strict US/EU synchronous business hours or explicit 40h/wk W2 employment.
-- Give 1-6 IF:
-  1) Disguised rigid 40h/wk full-time employee role, link-farm/aggregator post, talent agency/marketplace ad, or demands strict daytime/late-night GMT+7 synchronous overlap.
-  2) Hidden country restrictions (US/EU/UK only) or requires BYOK paid subscriptions.
+  1) Legitimate direct-client B2B contract or flexible remote role where async/part-time arrangement can be pitched, as long as it does NOT demand strict US/EU synchronous business hours or explicit 40h/wk W2 employment.
 
 Output STRICTLY valid JSON without markdown blocks:
-{{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan estimasi fleksibilitas waktunya)", "approved": true}}
+{{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan estimasi fleksibilitas waktu & nilai ROI)", "approved": true}}
 """
     try:
         raw_res = generate_with_fallback(client, prompt, temperature=0.1)
@@ -1086,15 +1157,18 @@ def main():
         print("[!] Tidak ada proyek side-gig aman hari ini. Bot standby.")
         return
 
-    # Dinaikkan dari 5 menjadi 12 kandidat per run agar lebih banyak peluang dievaluasi AI
     candidates = unique_new_jobs[:12]
 
     if not GEMINI_API_KEY:
         print("[!] GEMINI_API_KEY belum diset. Mengirim mode radar standar...")
-        message = "<b>⚡ SIDE-GIG SNIPER RADAR (NO-AI FALLBACK)</b>\n====================================\n\n"
+        blocks = [
+            "<b>⚡ SIDE-GIG SNIPER RADAR (NO-AI FALLBACK)</b>\n====================================\n\n"
+        ]
         for idx, job in enumerate(candidates, 1):
-            message += f"<b>{idx}. {html.escape(job['title'])}</b>\n🔗 <a href='{job['url']}'>Apply</a>\n\n"
-        if send_telegram_message(message):
+            blocks.append(
+                f"<b>{idx}. {html.escape(job['title'])}</b>\n🔗 <a href='{job['url']}'>Apply</a>\n\n"
+            )
+        if send_telegram_messages(blocks):
             for job in candidates:
                 seen_urls.add(job["url"])
             save_seen_urls(seen_urls)
@@ -1128,18 +1202,20 @@ def main():
     if not approved_gigs:
         seen_urls.update(evaluated_urls)
         save_seen_urls(seen_urls)
-        print(f"🛑 Tidak ada prospek side-gig yang lolos QC (skor >= {MIN_QC_SCORE}) hari ini. Telegram tidak di-spam.")
+        print(
+            f"🛑 Tidak ada prospek side-gig yang lolos QC (skor >= {MIN_QC_SCORE}) hari ini. Telegram tidak di-spam."
+        )
         return
 
-    message = (
+    blocks = [
         "<b>🎯 ASYNC SIDE-GIG BRIEFING (QC APPROVED)</b>\n"
         f"<i>Aman untuk full-time • Skor ≥ {MIN_QC_SCORE} • Pitch siap copas</i>\n"
         "====================================\n\n"
-    )
+    ]
 
     for idx, job in enumerate(approved_gigs, 1):
         tags_formatted = " | ".join(job["matches"])
-        message += (
+        blocks.append(
             f"<b>{idx}. [{job['ai_score']}/10] {html.escape(job['title'])}</b>\n"
             f"🏢 <b>Client:</b> {html.escape(job['company'])} | <b>Via:</b> {html.escape(job['source'])}\n"
             f"🎯 <b>Stack:</b> <code>{html.escape(tags_formatted)}</code>\n"
@@ -1149,7 +1225,7 @@ def main():
             f"🔗 <a href='{job['url']}'>Direct Apply / Contact</a>\n\n"
         )
 
-    if send_telegram_message(message):
+    if send_telegram_messages(blocks):
         seen_urls.update(evaluated_urls)
         save_seen_urls(seen_urls)
         print(f"[✓] Berhasil mengirim {len(approved_gigs)} prospek side-gig ke Telegram.")
