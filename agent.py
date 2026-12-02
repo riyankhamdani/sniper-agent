@@ -25,7 +25,7 @@ HEADERS = {
     "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
 }
 
-# Diperluas: menangkap nama jabatan MAUPUN stack teknis yang dicari klien freelance
+# Menangkap nama jabatan MAUPUN stack teknis yang dicari klien freelance
 INFRA_ROLE_REGEX = re.compile(
     r"\b("
     r"devops|sre|site reliability|platform engineer|infrastructure|infra|"
@@ -40,18 +40,19 @@ INFRA_ROLE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Blacklist role non-teknis, agregator link-farm, atau role client-facing berat sync
+# Blacklist role non-teknis, agregator link-farm, unpaid/equity, atau role client-facing berat sync
 EXCLUDE_ROLES_REGEX = re.compile(
     r"(?:\b(?:business development|sales|account"
     r" executive|marketing|recruiter|product"
-    r" manager|frontend|react|mobile|ios|android|designer|ui/ux|commission-only|equity"
-    r" only|unpaid|volunteer|intern|internship|forward deployed|solutions engineer|customer engineer|field engineer)\b|"
+    r" manager|frontend|react|mobile|ios|android|designer|ui/ux|commission[\s-]?only|equity[\s-]?only|"
+    r"unpaid|volunteer|intern|internship|rev[\s-]?share|revenue[\s-]?share|deferred\s+pay(?:ment)?|"
+    r"forward deployed|solutions engineer|customer engineer|field engineer)\b|"
     r"\b\d+\+\s+(?:devops|tech|remote)\s+jobs\b|"
     r"\bjobs\s+that\s+opened\b)",
     re.IGNORECASE,
 )
 
-# Blacklist postingan pencari kerja (Reverse Job Search) & bounty tidak bernilai
+# Blacklist postingan pencari kerja (Reverse Job Search) & bounty tidak bernilai (< $20 / credit)
 NOISE_LISTING_REGEX = re.compile(
     r"(?:"
     r"^\s*\[(?:seeking|for\s*hire)\]|"
@@ -59,8 +60,21 @@ NOISE_LISTING_REGEX = re.compile(
     r"\b\d{2}\s*[mf]\b.*\blooking\s+for\b|"
     r"\blooking\s+for\s+(?:a\s+|an\s+)?(?:remote|it|devops|cloud|sysadmin|full[\s-]?time|part[\s-]?time|entry[\s-]?level|junior|senior)?\s*(?:position|role|job|opportunity|work)\b|"
     r"\[\s*\$\s*0\s*\]|"
-    r"\$\s*[0-9](?:\.\d+)?\s*(?:site\s*credit|credit|bounty)?\b|"
-    r"\bsite\s*credit\b"
+    r"\$\s*(?:0|[1-9]|1[0-9])(?:\.\d+)?\s*(?:site\s*credit|credit|bounty|budget|hr|hour)?\b|"
+    r"\bsite\s*credit\b|"
+    r"\bstore\s*credit\b|"
+    r"\bswag\s*only\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Bukti bahwa issue GitHub benar-benar memiliki hadiah uang >= $20 atau platform bounty resmi
+BOUNTY_PROOF_REGEX = re.compile(
+    r"(?:"
+    r"\$\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\b|"
+    r"€\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\b|"
+    r"\b(?:algora\.io|issuehunt\.io|polar\.sh|opire\.dev|gitcoin\.co|bountysource)\b|"
+    r"\b(?:bounty|reward|prize)\s*(?:of|:|-|is)?\s*(?:usdt|usdc|\$|€)\s*(?:[2-9]\d|[1-9]\d{2,})"
     r")",
     re.IGNORECASE,
 )
@@ -241,7 +255,6 @@ def send_telegram_messages(blocks: list[str], max_len: int = 3600) -> bool:
             if current.strip():
                 chunks.append(current.strip())
                 current = ""
-            # Potong blok raksasa per baris agar tetap di bawah limit
             sub = ""
             for line in block.splitlines(keepends=True):
                 if len(sub) + len(line) > max_len:
@@ -289,9 +302,9 @@ def is_valid_gig(
 ) -> bool:
     combined_head = f"{header_or_title} {full_text[:1000]}"
 
-    # Buang postingan job seeker / $0 / site credit / intern / volunteer sejak dini
+    # Buang postingan job seeker / <$20 / site credit / intern / volunteer sejak dini
     if NOISE_LISTING_REGEX.search(header_or_title) or NOISE_LISTING_REGEX.search(
-        full_text[:400]
+        full_text[:600]
     ):
         return False
 
@@ -325,7 +338,9 @@ def is_valid_gig(
     if BYOK_EXCLUDE_REGEX.search(combined_head) or BYOK_EXCLUDE_REGEX.search(full_text):
         return False
 
-    if EXCLUDE_ROLES_REGEX.search(header_or_title):
+    if EXCLUDE_ROLES_REGEX.search(header_or_title) or EXCLUDE_ROLES_REGEX.search(
+        full_text[:600]
+    ):
         return False
 
     if not INFRA_ROLE_REGEX.search(combined_head):
@@ -355,7 +370,7 @@ def fetch_reddit_hiring_gigs() -> list:
     seen_post_urls = set()
 
     mirror_headers = {
-        "User-Agent": "SideGigRadar/2.0 (personal-job-scanner; non-commercial)",
+        "User-Agent": "SideGigRadar/2.1 (personal-job-scanner; non-commercial)",
         "Accept": "application/json",
     }
 
@@ -941,11 +956,11 @@ def fetch_workingnomads_contracts() -> list:
 
 
 def fetch_github_bounties_and_gigs() -> list:
-    """Scout 9: Issue GitHub publik bertag bounty / paid / freelance di ekosistem Cloud/K8s/Terraform."""
+    """Scout 9: Issue GitHub publik dengan bukti bounty/reward uang resmi (>= $20)."""
     jobs = []
     queries = [
-        'is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops)',
-        'is:issue is:open "paid" ("devops" OR "kubernetes" OR "terraform" OR "github actions")',
+        'is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift)',
+        'is:issue is:open ("algora.io" OR "polar.sh" OR "opire.dev" OR "issuehunt") (kubernetes OR terraform OR docker OR devops OR cloud)',
     ]
     seen_urls = set()
 
@@ -965,18 +980,25 @@ def fetch_github_bounties_and_gigs() -> list:
 
                 title = str(item.get("title") or "").strip()
                 body = str(item.get("body") or "")[:1500]
+                labels = [str(lbl.get("name") or "").lower() for lbl in item.get("labels", [])]
                 repo_url = str(item.get("repository_url") or "")
                 repo_name = "/".join(repo_url.split("/")[-2:]) if repo_url else "GitHub Repo"
 
-                # Abaikan task "Answer the X linked questions" yang biasanya kuis dokumentasi
+                # Abaikan task dokumentasi/kuis
                 if re.search(r"\banswer\s+the\s+\d+\s+linked\s+questions?\b", title, re.IGNORECASE):
+                    continue
+
+                # Wajib memiliki bukti nominal uang >= $20 / €20 atau platform bounty resmi atau label bounty/$
+                has_bounty_proof = bool(BOUNTY_PROOF_REGEX.search(f"{title}\n{body}"))
+                has_bounty_label = any("bounty" in lbl or "$" in lbl for lbl in labels)
+                if not (has_bounty_proof or has_bounty_label):
                     continue
 
                 if is_valid_gig(title, body, is_freelance_board=True, url=item_url):
                     matched = extract_matched_skills(f"{title} {body}")
                     if matched:
                         jobs.append({
-                            "source": "GitHub Bounty/Task",
+                            "source": "GitHub Verified Bounty",
                             "title": f"[{repo_name}] {title}",
                             "company": repo_name.split("/")[0],
                             "url": item_url,
@@ -987,7 +1009,7 @@ def fetch_github_bounties_and_gigs() -> list:
         except Exception as e:
             print(f"[-] GitHub Bounty error: {e}")
 
-    print(f"[*] GitHub Bounty/Task valid: {len(jobs)} listing")
+    print(f"[*] GitHub Verified Bounty valid: {len(jobs)} listing")
     return jobs
 
 
@@ -1055,8 +1077,8 @@ def generate_with_fallback(
 def agent_quality_control(client, job: dict) -> dict:
     """Karyawan 1 (QC Gatekeeper): Menilai kelayakan side-gig lebih dulu sebelum generate pitch."""
     prompt = f"""
-You are a pragmatic QC Manager for a Senior Cloud/DevOps Side-Gig Sniper pipeline.
-The candidate currently holds a daytime full-time Cloud Engineer role (GMT+7 / Jakarta) and wants legitimate freelance, contract, B2B, or bounty side gigs with direct clients (NOT talent agencies/marketplaces/aggregators).
+You are a strict QC Manager for a Senior Cloud/DevOps Side-Gig Sniper pipeline.
+The candidate holds a daytime full-time Cloud Engineer role (GMT+7 / Jakarta) and ONLY wants legitimate PAID freelance, contract, B2B, or verified cash/crypto bounty gigs with direct clients (NOT unpaid open-source issues, NOT talent agencies/aggregators).
 
 Evaluate this gig:
 Title: {job['title']}
@@ -1065,14 +1087,15 @@ URL: {job['url']}
 Details: {job.get('description', '')[:1200]}
 
 Hard Rejection Rules (MUST score 1-3 and approved: false):
+- Regular open-source GitHub issues that do NOT explicitly mention a cash/crypto bounty amount (>= $25) or an official bounty platform (Algora, Polar, Opire, IssueHunt).
 - Postings from job seekers ("Seeking...", "For hire", "Looking for a role").
-- Unpaid, volunteer, internship, $0 bounties, or trivial rewards like "$2 site credit" or non-cash store credits (minimum worthwhile cash/crypto bounty is $25 USD).
-- Pure documentation quizzes or trivial repository Q&A tasks that do not build real Cloud/DevOps/SRE engineering value.
+- Unpaid, volunteer, internship, equity-only, revenue-share, deferred payment, $0 bounties, or trivial rewards (< $25 USD or store/site credits).
+- Pure documentation quizzes or trivial repository Q&A tasks.
 - Disguised rigid 40h/wk full-time employee role, link-farm/aggregator post, talent agency ad, hidden country restrictions (US/EU/UK only), or requires BYOK paid subscriptions.
 
 Scoring Criteria (1-10):
 - Give 8-10 IF:
-  1) Clearly a paid freelance, part-time, fractional, project-based, meaningful cash/crypto bounty (>= $25), or async contract (<= 20 hrs/week) safe alongside a daytime full-time job.
+  1) Clearly a paid freelance, part-time, fractional, project-based, verified cash/crypto bounty (>= $25), or async contract (<= 20 hrs/week) safe alongside a daytime full-time job.
   2) Globally remote-friendly (open to APAC/Indonesia, async-first).
   3) Does NOT require paying out-of-pocket for AI subscriptions/API keys (no BYOK).
   4) Strong match with Cloud/K8s/Terraform/CI-CD/Linux/SRE/AI-infra.
@@ -1080,19 +1103,26 @@ Scoring Criteria (1-10):
   1) Legitimate direct-client B2B contract or flexible remote role where async/part-time arrangement can be pitched, as long as it does NOT demand strict US/EU synchronous business hours or explicit 40h/wk W2 employment.
 
 Output STRICTLY valid JSON without markdown blocks:
-{{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan estimasi fleksibilitas waktu & nilai ROI)", "approved": true}}
+{{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan estimasi fleksibilitas waktu & kejelasan bayaran/ROI)", "approved": true}}
 """
     try:
         raw_res = generate_with_fallback(client, prompt, temperature=0.1)
         clean_json = raw_res.replace("```json", "").replace("```", "").strip()
         return json.loads(clean_json)
     except Exception as e:
-        print(f"[!] Warning QC parse gagal ({e}), fallback skor 6.")
-        return {"score": 6, "reason": "Fallback QC parse", "approved": False}
+        print(f"[!] Warning QC parse gagal ({e}), fallback skor 5.")
+        return {"score": 5, "reason": "Fallback QC parse", "approved": False}
 
 
 def agent_solutions_architect(client, job: dict) -> str:
     """Karyawan 2 (Solutions Architect): Meracik pitch async / side-gig B2B hanya untuk listing lolos QC."""
+    is_bounty = "bounty" in job.get("source", "").lower()
+    engagement_instruction = (
+        "3. Frame your message as a concise GitHub bounty claim / implementation plan (ready to deliver asynchronously via PR with clean tests)."
+        if is_bounty
+        else "3. Explicitly frame your availability as an **async, milestone-based, or fractional specialist (10–15 hrs/week)** so expectations are clear from day one."
+    )
+
     prompt = f"""
 You are Riyan Khamdani, a Senior Cloud & DevOps/SRE Engineer (experienced in Kubernetes, OpenShift, Terraform, AWS/Azure/GCP, CI/CD, and AI infra).
 Write a sharp, direct B2B async/fractional freelance pitch for this opportunity:
@@ -1107,7 +1137,7 @@ Details:
 Rules:
 1. NO robotic AI fluff (strictly avoid "Dear hiring manager", "I hope this finds you well", "I am excited to apply", "thrilled").
 2. Keep it under 95 words in natural, confident English.
-3. Explicitly frame your availability as an **async, milestone-based, or fractional specialist (10–15 hrs/week)** so expectations are clear from day one.
+{engagement_instruction}
 4. Include 3 concrete technical "micro-audit / execution" bullets tailored specifically to their stack or pain points mentioned in the details.
 5. End with a low-friction async call to action (e.g., offering a quick async architecture audit or brief sync).
 6. Output ONLY the pitch text, nothing else.
@@ -1120,7 +1150,7 @@ def main():
     print(f"[*] Total history seen URLs: {len(seen_urls)}")
 
     all_jobs = []
-    # Sumber prioritas tinggi khusus freelance, task, & kontrak pendek
+    # Sumber prioritas tinggi khusus freelance, verified bounty, & kontrak pendek
     all_jobs.extend(fetch_reddit_hiring_gigs())
     all_jobs.extend(fetch_github_bounties_and_gigs())
     all_jobs.extend(fetch_himalayas_contracts())
@@ -1187,7 +1217,7 @@ def main():
             print(f"    -> QC Skor: {score}/10 | {reason}")
             evaluated_urls.add(job["url"])
 
-            if score >= MIN_QC_SCORE and (qc.get("approved", False) or score >= 7):
+            if score >= MIN_QC_SCORE and qc.get("approved", False):
                 print("    -> Lolos QC! Meracik async pitch...")
                 pitch = agent_solutions_architect(client, job)
                 job["ai_pitch"] = pitch
