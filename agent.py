@@ -12,6 +12,7 @@ from google.genai import types
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 STATE_FILE = "seen_urls.json"
 
 # Ambang batas skor QC minimal untuk dikirim ke Telegram (7 = bagus & realistis, 8+ = ideal)
@@ -958,18 +959,31 @@ def fetch_workingnomads_contracts() -> list:
 def fetch_github_bounties_and_gigs() -> list:
     """Scout 9: Issue GitHub publik dengan bukti bounty/reward uang resmi (>= $20)."""
     jobs = []
+    # GitHub Search API hanya mendukung maksimal satu grup OR per query (hindari 422 Unprocessable Entity)
     queries = [
-        'is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift)',
-        'is:issue is:open ("algora.io" OR "polar.sh" OR "opire.dev" OR "issuehunt") (kubernetes OR terraform OR docker OR devops OR cloud)',
+        "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift)",
+        'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops OR cloud)',
+        'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops OR cloud)',
+        'is:issue is:open "opire.dev" (kubernetes OR terraform OR docker OR devops OR cloud)',
+        'is:issue is:open "issuehunt" (kubernetes OR terraform OR docker OR devops OR cloud)',
     ]
     seen_urls = set()
 
+    gh_headers = dict(HEADERS)
+    gh_headers["Accept"] = "application/vnd.github+json"
+    if GITHUB_TOKEN and GITHUB_TOKEN.strip():
+        gh_headers["Authorization"] = f"Bearer {GITHUB_TOKEN.strip()}"
+
     for q in queries:
         try:
-            url = f"https://api.github.com/search/issues?q={requests.utils.quote(q)}&sort=created&order=desc&per_page=20"
-            resp = requests.get(url, headers=HEADERS, timeout=15)
-            if resp.status_code == 403:
-                continue
+            url = (
+                "https://api.github.com/search/issues"
+                f"?q={requests.utils.quote(q)}&sort=created&order=desc&per_page=20"
+            )
+            resp = requests.get(url, headers=gh_headers, timeout=15)
+            if resp.status_code in (403, 429):
+                print("[-] GitHub Search rate limit tercapai, menghentikan sisa query bounty.")
+                break
             resp.raise_for_status()
 
             for item in resp.json().get("items", []):
@@ -1006,6 +1020,7 @@ def fetch_github_bounties_and_gigs() -> list:
                             "matches": matched,
                             "description": body or title,
                         })
+            time.sleep(1.5)
         except Exception as e:
             print(f"[-] GitHub Bounty error: {e}")
 
