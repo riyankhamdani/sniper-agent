@@ -17,6 +17,8 @@ STATE_FILE = "seen_urls.json"
 
 # Ambang batas skor QC minimal untuk dikirim ke Telegram (7 = bagus & realistis, 8+ = ideal)
 MIN_QC_SCORE = 7
+# Maksimal umur postingan (hari) agar tidak menarik arsip basi berbulan-bulan lalu
+MAX_POST_AGE_DAYS = 14
 
 HEADERS = {
     "User-Agent": (
@@ -64,7 +66,18 @@ NOISE_LISTING_REGEX = re.compile(
     r"\$\s*(?:0|[1-9]|1[0-9])(?:\.\d+)?\s*(?:site\s*credit|credit|bounty|budget|hr|hour)?\b|"
     r"\bsite\s*credit\b|"
     r"\bstore\s*credit\b|"
-    r"\bswag\s*only\b"
+    r"\bswag\s*only\b|"
+    r"\[deleted\]|"
+    r"\[removed\]"
+    r")",
+    re.IGNORECASE,
+)
+
+# Pola indikasi work proxy / sub-contracting ilegal atas nama orang lain
+PROXY_SCAM_REGEX = re.compile(
+    r"(?:"
+    r"\b(?:work\s+under\s+my\s+name|use\s+my\s+identity|take\s+interviews?\s+for\s+me|proxy\s+(?:work|job|interview|engineer))\b|"
+    r"\b(?:split\s+(?:the\s+)?(?:salary|paycheck|income)|share\s+my\s+account)\b"
     r")",
     re.IGNORECASE,
 )
@@ -303,10 +316,13 @@ def is_valid_gig(
 ) -> bool:
     combined_head = f"{header_or_title} {full_text[:1000]}"
 
-    # Buang postingan job seeker / <$20 / site credit / intern / volunteer sejak dini
+    # Buang postingan job seeker / <$20 / site credit / deleted / proxy scam sejak dini
     if NOISE_LISTING_REGEX.search(header_or_title) or NOISE_LISTING_REGEX.search(
         full_text[:600]
     ):
+        return False
+
+    if PROXY_SCAM_REGEX.search(combined_head) or PROXY_SCAM_REGEX.search(full_text):
         return False
 
     if (
@@ -357,8 +373,59 @@ def is_valid_gig(
     return True
 
 
+def verify_reddit_post_alive(item_url: str, max_age_seconds: int) -> bool:
+    """Memastikan postingan Reddit belum dihapus ([deleted]/[removed]), tidak di-banned, dan masih baru."""
+    try:
+        clean_url = item_url.split("?")[0].rstrip("/")
+        json_url = f"{clean_url}.json"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; SideGigRadar/2.2; +https://github.com)",
+            "Accept": "application/json",
+        }
+        resp = requests.get(json_url, headers=headers, timeout=10)
+        if resp.status_code in (403, 404, 410, 451):
+            return False
+        if resp.status_code != 200:
+            # Jika kena rate-limit 429 sementara, jangan langsung gugurkan bila timestamp sudah tervalidasi
+            return True
+
+        data = resp.json()
+        if not isinstance(data, list) or not data:
+            return False
+        post_data = data[0]["data"]["children"][0]["data"]
+
+        author = str(post_data.get("author") or "").strip().lower()
+        selftext = str(post_data.get("selftext") or "").strip().lower()
+        removed_cat = post_data.get("removed_by_category")
+        created_utc = float(post_data.get("created_utc") or 0)
+
+        if author in ("", "[deleted]", "[removed]", "automoderator"):
+            return False
+        if selftext in ("[deleted]", "[removed]"):
+            return False
+        if removed_cat:
+            return False
+        if created_utc and (time.time() - created_utc) > max_age_seconds:
+            return False
+
+        # Cek apakah ada komentar teratas yang menandai postingan sebagai scam/banned
+        if len(data) > 1:
+            comments = data[1].get("data", {}).get("children", [])
+            for c in comments[:8]:
+                c_body = str(c.get("data", {}).get("body") or "").lower()
+                if any(
+                    flag in c_body
+                    for flag in ("proxy scam", "op was banned", "is a scam", "work proxy")
+                ):
+                    return False
+
+        return True
+    except Exception:
+        return True
+
+
 def fetch_reddit_hiring_gigs() -> list:
-    """Scout 1: Postingan [Hiring] Reddit (Arctic Shift -> PullPush -> Google News RSS)."""
+    """Scout 1: Postingan [Hiring] Reddit (Arctic Shift -> PullPush -> Google News RSS) + filter umur & status aktif."""
     jobs = []
     subreddits = [
         "forhire",
@@ -369,9 +436,11 @@ def fetch_reddit_hiring_gigs() -> list:
         "sysadminjobs",
     ]
     seen_post_urls = set()
+    max_age_seconds = MAX_POST_AGE_DAYS * 86400
+    cutoff_ts = int(time.time() - max_age_seconds)
 
     mirror_headers = {
-        "User-Agent": "SideGigRadar/2.1 (personal-job-scanner; non-commercial)",
+        "User-Agent": "SideGigRadar/2.2 (personal-job-scanner; non-commercial)",
         "Accept": "application/json",
     }
 
@@ -379,6 +448,14 @@ def fetch_reddit_hiring_gigs() -> list:
         sub: str, title: str, body: str, author: str, item_url: str, created_ts: int
     ):
         if not item_url or item_url in seen_post_urls:
+            return
+
+        # Tolak postingan lama (> 14 hari) atau dari author terhapus/bot
+        if created_ts and created_ts < cutoff_ts:
+            return
+        if not author or author.strip().lower() in ("[deleted]", "[removed]", "automoderator"):
+            return
+        if not body or body.strip().lower() in ("[deleted]", "[removed]"):
             return
         if NOISE_LISTING_REGEX.search(title):
             return
@@ -391,6 +468,8 @@ def fetch_reddit_hiring_gigs() -> list:
         if is_valid_gig(title, body, is_freelance_board=is_freelance_sub, url=item_url):
             matched = extract_matched_skills(f"{title} {body}")
             if matched:
+                if not verify_reddit_post_alive(item_url, max_age_seconds):
+                    return
                 seen_post_urls.add(item_url)
                 date_str = (
                     time.strftime("%Y-%m-%d", time.gmtime(created_ts))
@@ -400,7 +479,7 @@ def fetch_reddit_hiring_gigs() -> list:
                 jobs.append({
                     "source": f"Reddit r/{sub}",
                     "title": title,
-                    "company": f"u/{author or 'client'}",
+                    "company": f"u/{author}",
                     "url": item_url,
                     "date": date_str,
                     "matches": matched,
@@ -411,18 +490,18 @@ def fetch_reddit_hiring_gigs() -> list:
         fetched = False
         errors = []
 
-        # JALUR 1: Arctic Shift API
+        # JALUR 1: Arctic Shift API (dengan filter after=cutoff_ts)
         try:
             as_url = (
                 "https://arctic-shift.photon-reddit.com/api/posts/search"
-                f"?subreddit={sub}&limit=100&sort=desc"
+                f"?subreddit={sub}&after={cutoff_ts}&limit=100&sort=desc"
             )
             resp = requests.get(as_url, headers=mirror_headers, timeout=15)
             resp.raise_for_status()
             for post in resp.json().get("data", []):
                 title = html.unescape(str(post.get("title") or "")).strip()
                 body = html.unescape(str(post.get("selftext") or "")).strip()
-                author = str(post.get("author") or "client").strip()
+                author = str(post.get("author") or "").strip()
                 permalink = str(post.get("permalink") or "").strip()
                 post_id = str(post.get("id") or "").strip()
                 item_url = (
@@ -440,19 +519,19 @@ def fetch_reddit_hiring_gigs() -> list:
         except Exception as e:
             errors.append(f"ArcticShift: {e}")
 
-        # JALUR 2: PullPush API
+        # JALUR 2: PullPush API (dengan filter after=cutoff_ts)
         if not fetched:
             try:
                 pp_url = (
                     "https://api.pullpush.io/reddit/search/submission/"
-                    f"?subreddit={sub}&size=100"
+                    f"?subreddit={sub}&after={cutoff_ts}&size=100"
                 )
                 resp = requests.get(pp_url, headers=mirror_headers, timeout=15)
                 resp.raise_for_status()
                 for post in resp.json().get("data", []):
                     title = html.unescape(str(post.get("title") or "")).strip()
                     body = html.unescape(str(post.get("selftext") or "")).strip()
-                    author = str(post.get("author") or "client").strip()
+                    author = str(post.get("author") or "").strip()
                     permalink = str(post.get("permalink") or "").strip()
                     post_id = str(post.get("id") or "").strip()
                     item_url = (
@@ -470,7 +549,7 @@ def fetch_reddit_hiring_gigs() -> list:
             except Exception as e:
                 errors.append(f"PullPush: {e}")
 
-        # JALUR 3: Google News RSS Indexer
+        # JALUR 3: Google News RSS Indexer (7 hari terakhir)
         if not fetched:
             try:
                 gnews_url = (
@@ -959,7 +1038,6 @@ def fetch_workingnomads_contracts() -> list:
 def fetch_github_bounties_and_gigs() -> list:
     """Scout 9: Issue GitHub publik dengan bukti bounty/reward uang resmi (>= $20)."""
     jobs = []
-    # GitHub Search API hanya mendukung maksimal satu grup OR per query (hindari 422 Unprocessable Entity)
     queries = [
         "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift)",
         'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops OR cloud)',
@@ -998,11 +1076,9 @@ def fetch_github_bounties_and_gigs() -> list:
                 repo_url = str(item.get("repository_url") or "")
                 repo_name = "/".join(repo_url.split("/")[-2:]) if repo_url else "GitHub Repo"
 
-                # Abaikan task dokumentasi/kuis
                 if re.search(r"\banswer\s+the\s+\d+\s+linked\s+questions?\b", title, re.IGNORECASE):
                     continue
 
-                # Wajib memiliki bukti nominal uang >= $20 / €20 atau platform bounty resmi atau label bounty/$
                 has_bounty_proof = bool(BOUNTY_PROOF_REGEX.search(f"{title}\n{body}"))
                 has_bounty_label = any("bounty" in lbl or "$" in lbl for lbl in labels)
                 if not (has_bounty_proof or has_bounty_label):
@@ -1090,35 +1166,38 @@ def generate_with_fallback(
 
 
 def agent_quality_control(client, job: dict) -> dict:
-    """Karyawan 1 (QC Gatekeeper): Menilai kelayakan side-gig lebih dulu sebelum generate pitch."""
+    """Karyawan 1 (QC Gatekeeper): Menilai kelayakan side-gig & memfilter proxy scam / lowongan bodong."""
     prompt = f"""
 You are a strict QC Manager for a Senior Cloud/DevOps Side-Gig Sniper pipeline.
-The candidate holds a daytime full-time Cloud Engineer role (GMT+7 / Jakarta) and ONLY wants legitimate PAID freelance, contract, B2B, or verified cash/crypto bounty gigs with direct clients (NOT unpaid open-source issues, NOT talent agencies/aggregators).
+The candidate holds a daytime full-time Cloud Engineer role (GMT+7 / Jakarta) and ONLY wants legitimate PAID freelance, contract, B2B, or verified cash/crypto bounty gigs with real, verifiable clients (NOT work proxy scams, NOT unpaid open-source issues, NOT talent agencies/aggregators).
 
 Evaluate this gig:
 Title: {job['title']}
 Source: {job['source']}
+Company/Author: {job.get('company', '')}
+Date: {job.get('date', '')}
 URL: {job['url']}
 Details: {job.get('description', '')[:1200]}
 
 Hard Rejection Rules (MUST score 1-3 and approved: false):
+- Work proxy scams or identity-sharing schemes (e.g., anonymous Reddit accounts offering $50-$100+/hr for "AI / Data Center / Cloud" consulting without naming a verifiable company, website, or official business contact).
+- Deleted, empty, or vague posts lacking concrete technical scope and verifiable client identity.
 - Regular open-source GitHub issues that do NOT explicitly mention a cash/crypto bounty amount (>= $25) or an official bounty platform (Algora, Polar, Opire, IssueHunt).
 - Postings from job seekers ("Seeking...", "For hire", "Looking for a role").
 - Unpaid, volunteer, internship, equity-only, revenue-share, deferred payment, $0 bounties, or trivial rewards (< $25 USD or store/site credits).
-- Pure documentation quizzes or trivial repository Q&A tasks.
 - Disguised rigid 40h/wk full-time employee role, link-farm/aggregator post, talent agency ad, hidden country restrictions (US/EU/UK only), or requires BYOK paid subscriptions.
 
 Scoring Criteria (1-10):
 - Give 8-10 IF:
-  1) Clearly a paid freelance, part-time, fractional, project-based, verified cash/crypto bounty (>= $25), or async contract (<= 20 hrs/week) safe alongside a daytime full-time job.
+  1) Clearly a legitimate, verifiable client offering paid freelance, part-time, fractional, project-based, verified cash/crypto bounty (>= $25), or async contract (<= 20 hrs/week) safe alongside a daytime full-time job.
   2) Globally remote-friendly (open to APAC/Indonesia, async-first).
   3) Does NOT require paying out-of-pocket for AI subscriptions/API keys (no BYOK).
   4) Strong match with Cloud/K8s/Terraform/CI-CD/Linux/SRE/AI-infra.
 - Give 7 IF:
-  1) Legitimate direct-client B2B contract or flexible remote role where async/part-time arrangement can be pitched, as long as it does NOT demand strict US/EU synchronous business hours or explicit 40h/wk W2 employment.
+  1) Legitimate direct-client B2B contract or flexible remote role with verifiable company details where async/part-time arrangement can be pitched, as long as it does NOT demand strict US/EU synchronous business hours or explicit 40h/wk W2 employment.
 
 Output STRICTLY valid JSON without markdown blocks:
-{{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan estimasi fleksibilitas waktu & kejelasan bayaran/ROI)", "approved": true}}
+{{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan kredibilitas klien, estimasi fleksibilitas waktu & kejelasan bayaran)", "approved": true}}
 """
     try:
         raw_res = generate_with_fallback(client, prompt, temperature=0.1)
