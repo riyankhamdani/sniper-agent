@@ -28,17 +28,19 @@ HEADERS = {
     "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
 }
 
-# Menangkap nama jabatan MAUPUN stack teknis yang dicari klien freelance
+# Menangkap nama jabatan MAUPUN stack teknis & kebutuhan proyek freelance berbayar (Cloud, DevOps, Backend, Automation, Data)
 INFRA_ROLE_REGEX = re.compile(
     r"\b("
     r"devops|sre|site reliability|platform engineer|infrastructure|infra|"
     r"kubernetes|k8s|openshift|eks|gke|aks|helm|argocd|gitops|"
     r"cloud engineer|cloud architect|cloud migration|cloud security|"
-    r"systems engineer|sysadmin|linux|ubuntu|rhel|bash|"
+    r"systems engineer|sysadmin|linux|ubuntu|rhel|bash|shell script|"
     r"terraform|ansible|iac|pulumi|cloudformation|"
     r"docker|container|ci/cd|github actions|gitlab ci|jenkins|"
     r"aws|azure|gcp|google cloud|vmware|vsphere|mlops|ai infra|"
-    r"prometheus|grafana|observability"
+    r"prometheus|grafana|observability|"
+    r"backend|python|fastapi|django|flask|node\.?js|golang|api integration|"
+    r"automation|scraper|scraping|etl|data pipeline|data engineer|sql|postgres|postgresql"
     r")\b",
     re.IGNORECASE,
 )
@@ -55,7 +57,13 @@ EXCLUDE_ROLES_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Blacklist postingan pencari kerja (Reverse Job Search) & bounty tidak bernilai (< $20 / credit)
+# Blacklist level jabatan struktural/korporat full-time di judul lowongan
+FULLTIME_TITLE_REGEX = re.compile(
+    r"\b(staff|principal|head\s+of|vp|vice\s+president|director|engineering\s+manager)\b",
+    re.IGNORECASE,
+)
+
+# Blacklist postingan pencari kerja (Reverse Job Search) & bounty/bayaran tidak bernilai (< $20 / credit)
 NOISE_LISTING_REGEX = re.compile(
     r"(?:"
     r"^\s*\[(?:seeking|for\s*hire)\]|"
@@ -117,7 +125,7 @@ HEAVY_COMMITMENT_REGEX = re.compile(
 
 # Prioritas tinggi untuk side-gig async / fleksibel
 ASYNC_PRIORITY_REGEX = re.compile(
-    r"\b(async|asynchronous|part[\s-]?time|fractional|advisory|project[\s-]?based|retainer|bounty|flexible\s+hours|weekend|audit|setup|migration|one[\s-]?off|quick\s+fix)\b",
+    r"\b(async|asynchronous|part[\s-]?time|fractional|advisory|project[\s-]?based|retainer|bounty|flexible\s+hours|weekend|audit|setup|migration|one[\s-]?off|quick\s+fix|hourly|fixed[\s-]?price)\b",
     re.IGNORECASE,
 )
 
@@ -138,7 +146,7 @@ AGENCY_EXCLUDE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Skill mapping profil CV Riyan Khamdani
+# Skill mapping profil teknis (Cloud, K8s, IaC, Automation/Backend, Data/AI Infra)
 PROFILE_KEYWORDS = {
     "OpenShift / K8s": [
         "openshift",
@@ -162,6 +170,8 @@ PROFILE_KEYWORDS = {
         "gitops",
         "argocd",
         "pulumi",
+        "automation",
+        "bash",
     ],
     "Cloud & Linux": [
         "aws",
@@ -174,15 +184,20 @@ PROFILE_KEYWORDS = {
         "ubuntu",
         "nginx",
     ],
-    "Virtualization & Sec": [
-        "vmware",
-        "vsphere",
-        "nsx-t",
-        "zerto",
-        "vault",
-        "iam",
-        "security",
-        "hardening",
+    "Backend & Data": [
+        "python",
+        "fastapi",
+        "django",
+        "flask",
+        "golang",
+        "node.js",
+        "api integration",
+        "etl",
+        "data pipeline",
+        "sql",
+        "postgresql",
+        "postgres",
+        "scraping",
     ],
     "AI Infra & Observability": [
         "ai platform",
@@ -194,16 +209,19 @@ PROFILE_KEYWORDS = {
         "platform",
         "prometheus",
         "grafana",
+        "security",
     ],
 }
 
-# Pola deteksi proyek lepas / kontrak / fractional / B2B / konsultan / task-based
+# Pola deteksi proyek lepas / kontrak / fractional / part-time / bayaran per jam atau proyek
 CONTRACT_REGEX = re.compile(
     r"(?<!smart\s)(?<!federal\s)(?<!government\s)(?<!no\s)(?<!not\s)\b("
-    r"contract|contractor|freelance|freelancer|b2b|c2c|corp[\s-]to[\s-]corp|"
-    r"hourly|retainer|part[\s-]time|fractional|1099|project[\s-]based|"
-    r"short[\s-]term|consultant|consulting|outside\s+ir35|independent\s+contractor|"
-    r"bounty|milestone|one[\s-]?off|audit|help\s+(?:with|us|me)|looking\s+for\s+(?:a|an)\s+(?:devops|cloud|k8s|kubernetes|aws|terraform)"
+    r"contract(?:or)?|freelance(?:r)?|b2b|c2c|corp[\s-]to[\s-]corp|"
+    r"hourly|retainer|part[\s-]?time|fractional|1099|project[\s-]based|"
+    r"short[\s-]term|outside\s+ir35|independent\s+contractor|"
+    r"bounty|milestone|one[\s-]?off|moonlight(?:ing)?|side[\s-]?gig|"
+    r"fixed[\s-]?price|fixed[\s-]?budget|paid\s+(?:gig|project|task|work|opportunity)|"
+    r"\d{1,2}\s*[-–to]+\s*(?:1[0-9]|2[0-5])\s*(?:hrs?|hours?)\s*(?:/|per)\s*week"
     r")\b",
     re.IGNORECASE,
 )
@@ -332,6 +350,12 @@ def is_valid_gig(
     ):
         return False
 
+    # Tolak jabatan korporat struktural (Staff, Principal, Director, dll.) jika tidak eksplisit async/part-time
+    if FULLTIME_TITLE_REGEX.search(header_or_title) and not ASYNC_PRIORITY_REGEX.search(
+        combined_head
+    ):
+        return False
+
     # Tolak full-time kecuali ada penegasan kontrak / freelance / part-time / async
     if re.search(
         r"\b(full[\s-]time|permanent\s+role|w2\s+employee)\b",
@@ -360,15 +384,14 @@ def is_valid_gig(
     ):
         return False
 
-    if not INFRA_ROLE_REGEX.search(combined_head):
+    if not INFRA_ROLE_REGEX.search(f"{header_or_title} {full_text[:1500]}"):
         return False
 
     if not is_freelance_board:
         if NO_CONTRACT_REGEX.search(full_text):
             return False
-        return bool(
-            CONTRACT_REGEX.search(combined_head) or CONTRACT_REGEX.search(full_text)
-        )
+        # Periksa sinyal kontrak/freelance/part-time/paid di judul maupun isi deskripsi
+        return bool(CONTRACT_REGEX.search(f"{header_or_title} {full_text}"))
 
     return True
 
@@ -379,14 +402,13 @@ def verify_reddit_post_alive(item_url: str, max_age_seconds: int) -> bool:
         clean_url = item_url.split("?")[0].rstrip("/")
         json_url = f"{clean_url}.json"
         headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; SideGigRadar/2.2; +https://github.com)",
+            "User-Agent": "Mozilla/5.0 (compatible; SideGigRadar/2.3; +https://github.com)",
             "Accept": "application/json",
         }
         resp = requests.get(json_url, headers=headers, timeout=10)
         if resp.status_code in (403, 404, 410, 451):
             return False
         if resp.status_code != 200:
-            # Jika kena rate-limit 429 sementara, jangan langsung gugurkan bila timestamp sudah tervalidasi
             return True
 
         data = resp.json()
@@ -408,7 +430,6 @@ def verify_reddit_post_alive(item_url: str, max_age_seconds: int) -> bool:
         if created_utc and (time.time() - created_utc) > max_age_seconds:
             return False
 
-        # Cek apakah ada komentar teratas yang menandai postingan sebagai scam/banned
         if len(data) > 1:
             comments = data[1].get("data", {}).get("children", [])
             for c in comments[:8]:
@@ -425,7 +446,7 @@ def verify_reddit_post_alive(item_url: str, max_age_seconds: int) -> bool:
 
 
 def fetch_reddit_hiring_gigs() -> list:
-    """Scout 1: Postingan [Hiring] Reddit (Arctic Shift -> PullPush -> Google News RSS) + filter umur & status aktif."""
+    """Scout 1: Postingan [Hiring] berbayar dari klien langsung di Reddit."""
     jobs = []
     subreddits = [
         "forhire",
@@ -434,13 +455,14 @@ def fetch_reddit_hiring_gigs() -> list:
         "devopsjobs",
         "techjobs",
         "sysadminjobs",
+        "PythonJobs",
     ]
     seen_post_urls = set()
     max_age_seconds = MAX_POST_AGE_DAYS * 86400
     cutoff_ts = int(time.time() - max_age_seconds)
 
     mirror_headers = {
-        "User-Agent": "SideGigRadar/2.2 (personal-job-scanner; non-commercial)",
+        "User-Agent": "SideGigRadar/2.3 (personal-job-scanner; non-commercial)",
         "Accept": "application/json",
     }
 
@@ -450,7 +472,6 @@ def fetch_reddit_hiring_gigs() -> list:
         if not item_url or item_url in seen_post_urls:
             return
 
-        # Tolak postingan lama (> 14 hari) atau dari author terhapus/bot
         if created_ts and created_ts < cutoff_ts:
             return
         if not author or author.strip().lower() in ("[deleted]", "[removed]", "automoderator"):
@@ -490,7 +511,7 @@ def fetch_reddit_hiring_gigs() -> list:
         fetched = False
         errors = []
 
-        # JALUR 1: Arctic Shift API (dengan filter after=cutoff_ts)
+        # JALUR 1: Arctic Shift API
         try:
             as_url = (
                 "https://arctic-shift.photon-reddit.com/api/posts/search"
@@ -519,7 +540,7 @@ def fetch_reddit_hiring_gigs() -> list:
         except Exception as e:
             errors.append(f"ArcticShift: {e}")
 
-        # JALUR 2: PullPush API (dengan filter after=cutoff_ts)
+        # JALUR 2: PullPush API
         if not fetched:
             try:
                 pp_url = (
@@ -549,7 +570,7 @@ def fetch_reddit_hiring_gigs() -> list:
             except Exception as e:
                 errors.append(f"PullPush: {e}")
 
-        # JALUR 3: Google News RSS Indexer (7 hari terakhir)
+        # JALUR 3: Google News RSS Indexer
         if not fetched:
             try:
                 gnews_url = (
@@ -608,7 +629,7 @@ def fetch_himalayas_contracts() -> list:
             is_explicit_contract = any(
                 k in emp_type for k in ["part", "contract", "freelance", "temp"]
             )
-            if not is_explicit_contract and not CONTRACT_REGEX.search(f"{title} {desc[:600]}"):
+            if not is_explicit_contract and not CONTRACT_REGEX.search(f"{title} {desc}"):
                 continue
 
             restrictions = item.get("locationRestrictions") or []
@@ -646,7 +667,7 @@ def fetch_himalayas_contracts() -> list:
 
 
 def fetch_hn_freelance_gigs() -> list:
-    """Scout 3: Scan thread 'Seeking Freelancer' & kontrak di Hacker News."""
+    """Scout 3: Scan thread 'Seeking Freelancer' & proyek kontrak berbayar di Hacker News."""
     jobs = []
     try:
         url = "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=15"
@@ -668,7 +689,7 @@ def fetch_hn_freelance_gigs() -> list:
 
             query_str = (
                 "devops OR kubernetes OR terraform OR sre OR infrastructure OR aws OR"
-                " azure OR cloud OR openshift OR docker OR linux"
+                " azure OR cloud OR python OR automation OR backend OR linux"
             )
             comments_url = (
                 "https://hn.algolia.com/api/v1/search_by_date"
@@ -732,9 +753,9 @@ def fetch_hn_freelance_gigs() -> list:
 
 
 def fetch_remotive_contracts() -> list:
-    """Scout 4: Proyek kontrak/B2B DevOps & Software dari Remotive."""
+    """Scout 4: Proyek kontrak/B2B DevOps, Software & Data dari Remotive."""
     jobs = []
-    categories = ["devops", "software-dev"]
+    categories = ["devops", "software-dev", "data"]
     seen_ids = set()
 
     for cat in categories:
@@ -887,6 +908,7 @@ def fetch_wwr_contracts() -> list:
                     re.DOTALL,
                 )
                 region_m = re.search(r"<region>(.*?)</region>", raw_item)
+                type_m = re.search(r"<type>(.*?)</type>", raw_item)
 
                 title = html.unescape(title_m.group(1)).strip() if title_m else ""
                 link = link_m.group(1).strip() if link_m else ""
@@ -900,10 +922,17 @@ def fetch_wwr_contracts() -> list:
                     else ""
                 )
                 region = region_m.group(1).strip().lower() if region_m else ""
+                job_type = type_m.group(1).strip().lower() if type_m else ""
 
-                header_meta = f"{title} | {region}"
+                if "full-time" in job_type and not CONTRACT_REGEX.search(title):
+                    continue
+
+                is_explicit_contract = any(
+                    k in job_type for k in ["contract", "freelance", "part-time"]
+                )
+                header_meta = f"{title} | {region} | {job_type}"
                 if is_valid_gig(
-                    header_meta, desc, is_freelance_board=False, url=link
+                    header_meta, desc, is_freelance_board=is_explicit_contract, url=link
                 ):
                     matched = extract_matched_skills(f"{title} {desc}")
                     if matched:
@@ -926,10 +955,10 @@ def fetch_wwr_contracts() -> list:
 
 
 def fetch_jobicy_contracts() -> list:
-    """Scout 7: Listing kontrak/freelance DevOps & Cloud dari Jobicy API."""
+    """Scout 7: Listing kontrak/freelance DevOps, Cloud & Python dari Jobicy API."""
     jobs = []
     seen_urls = set()
-    for tag in ["devops", "cloud", "sysadmin"]:
+    for tag in ["devops", "cloud", "sysadmin", "python"]:
         try:
             url = f"https://jobicy.com/api/v2/remote-jobs?count=50&tag={tag}"
             resp = requests.get(url, headers=HEADERS, timeout=15)
@@ -989,7 +1018,7 @@ def fetch_jobicy_contracts() -> list:
 
 
 def fetch_workingnomads_contracts() -> list:
-    """Scout 8: Listing kontrak DevOps dari Working Nomads API."""
+    """Scout 8: Listing kontrak DevOps & Development dari Working Nomads API."""
     jobs = []
     try:
         url = "https://www.workingnomads.com/api/exposed_jobs/"
@@ -1013,9 +1042,12 @@ def fetch_workingnomads_contracts() -> list:
             ):
                 continue
 
+            is_tagged_contract = any(
+                t in tags for t in ["contract", "freelance", "part-time", "part time"]
+            )
             header_meta = f"{title} | {location} | {tags}"
             if is_valid_gig(
-                header_meta, desc, is_freelance_board=False, url=item_url
+                header_meta, desc, is_freelance_board=is_tagged_contract, url=item_url
             ):
                 matched = extract_matched_skills(f"{title} {tags} {desc}")
                 if matched:
@@ -1039,11 +1071,11 @@ def fetch_github_bounties_and_gigs() -> list:
     """Scout 9: Issue GitHub publik dengan bukti bounty/reward uang resmi (>= $20)."""
     jobs = []
     queries = [
-        "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift)",
-        'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops OR cloud)',
-        'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops OR cloud)',
-        'is:issue is:open "opire.dev" (kubernetes OR terraform OR docker OR devops OR cloud)',
-        'is:issue is:open "issuehunt" (kubernetes OR terraform OR docker OR devops OR cloud)',
+        "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift OR python OR automation)",
+        'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR api)',
+        'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR automation)',
+        'is:issue is:open "opire.dev" (kubernetes OR terraform OR docker OR devops OR cloud OR python)',
+        'is:issue is:open "issuehunt" (kubernetes OR terraform OR docker OR devops OR cloud OR python)',
     ]
     seen_urls = set()
 
@@ -1166,10 +1198,10 @@ def generate_with_fallback(
 
 
 def agent_quality_control(client, job: dict) -> dict:
-    """Karyawan 1 (QC Gatekeeper): Menilai kelayakan side-gig & memfilter proxy scam / lowongan bodong."""
+    """Karyawan 1 (QC Gatekeeper): Menilai kelayakan semua proyek freelance/part-time berbayar (private client maupun OSS)."""
     prompt = f"""
-You are a strict QC Manager for a Senior Cloud/DevOps Side-Gig Sniper pipeline.
-The candidate holds a daytime full-time Cloud Engineer role (GMT+7 / Jakarta) and ONLY wants legitimate PAID freelance, contract, B2B, or verified cash/crypto bounty gigs with real, verifiable clients (NOT work proxy scams, NOT unpaid open-source issues, NOT talent agencies/aggregators).
+You are a strict QC Manager for a Senior Cloud, DevOps & Backend/Automation Side-Gig Sniper pipeline.
+The candidate holds a daytime full-time role (GMT+7 / Jakarta) and wants ANY legitimate PAID freelance, part-time, retainer, B2B contract, private client project, or verified cash/crypto bounty gig (NOT limited to open-source; private startup/business paid projects are strongly welcome, as long as they are NOT full-time jobs and NOT scams).
 
 Evaluate this gig:
 Title: {job['title']}
@@ -1180,21 +1212,22 @@ URL: {job['url']}
 Details: {job.get('description', '')[:1200]}
 
 Hard Rejection Rules (MUST score 1-3 and approved: false):
-- Work proxy scams or identity-sharing schemes (e.g., anonymous Reddit accounts offering $50-$100+/hr for "AI / Data Center / Cloud" consulting without naming a verifiable company, website, or official business contact).
+- Any full-time role (40 hrs/week, permanent employee, Staff/Principal/Lead full-time position).
+- Work proxy scams or identity-sharing schemes (e.g., anonymous Reddit accounts offering $50-$100+/hr for generic consulting without naming a verifiable company, website, or official business contact).
 - Deleted, empty, or vague posts lacking concrete technical scope and verifiable client identity.
 - Regular open-source GitHub issues that do NOT explicitly mention a cash/crypto bounty amount (>= $25) or an official bounty platform (Algora, Polar, Opire, IssueHunt).
 - Postings from job seekers ("Seeking...", "For hire", "Looking for a role").
 - Unpaid, volunteer, internship, equity-only, revenue-share, deferred payment, $0 bounties, or trivial rewards (< $25 USD or store/site credits).
-- Disguised rigid 40h/wk full-time employee role, link-farm/aggregator post, talent agency ad, hidden country restrictions (US/EU/UK only), or requires BYOK paid subscriptions.
+- Link-farm/aggregator post, talent agency ad, hidden country restrictions (US/EU/UK only), or requires BYOK paid subscriptions.
 
 Scoring Criteria (1-10):
 - Give 8-10 IF:
-  1) Clearly a legitimate, verifiable client offering paid freelance, part-time, fractional, project-based, verified cash/crypto bounty (>= $25), or async contract (<= 20 hrs/week) safe alongside a daytime full-time job.
+  1) Clearly a legitimate, verifiable private client, startup, or project offering PAID freelance, part-time, hourly, fixed-price project, retainer, or verified bounty (>= $25) safe alongside a daytime full-time job (<= 20 hrs/week or async/milestone-based).
   2) Globally remote-friendly (open to APAC/Indonesia, async-first).
   3) Does NOT require paying out-of-pocket for AI subscriptions/API keys (no BYOK).
-  4) Strong match with Cloud/K8s/Terraform/CI-CD/Linux/SRE/AI-infra.
+  4) Clear technical scope matching Cloud/K8s/Terraform/CI-CD/Linux/SRE/Backend/Python/Automation/Data pipelines.
 - Give 7 IF:
-  1) Legitimate direct-client B2B contract or flexible remote role with verifiable company details where async/part-time arrangement can be pitched, as long as it does NOT demand strict US/EU synchronous business hours or explicit 40h/wk W2 employment.
+  1) Legitimate direct-client paid freelance/contract or flexible part-time/advisory role with verifiable client/company details (even if exact hourly rate is negotiated upon discussion), provided it is clearly paid, non-full-time, and does NOT demand strict US/EU synchronous business hours.
 
 Output STRICTLY valid JSON without markdown blocks:
 {{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan kredibilitas klien, estimasi fleksibilitas waktu & kejelasan bayaran)", "approved": true}}
@@ -1218,7 +1251,7 @@ def agent_solutions_architect(client, job: dict) -> str:
     )
 
     prompt = f"""
-You are Riyan Khamdani, a Senior Cloud & DevOps/SRE Engineer (experienced in Kubernetes, OpenShift, Terraform, AWS/Azure/GCP, CI/CD, and AI infra).
+You are Riyan Khamdani, a Senior Cloud, DevOps/SRE & Backend Automation Engineer (experienced in Kubernetes, OpenShift, Terraform, AWS/Azure/GCP, CI/CD, Python/API automation, and AI/Data infra).
 Write a sharp, direct B2B async/fractional freelance pitch for this opportunity:
 
 Source: {job['source']}
@@ -1244,12 +1277,12 @@ def main():
     print(f"[*] Total history seen URLs: {len(seen_urls)}")
 
     all_jobs = []
-    # Sumber prioritas tinggi khusus freelance, verified bounty, & kontrak pendek
+    # Sumber prioritas tinggi khusus klien freelance langsung, proyek berbayar, & verified bounty
     all_jobs.extend(fetch_reddit_hiring_gigs())
-    all_jobs.extend(fetch_github_bounties_and_gigs())
-    all_jobs.extend(fetch_himalayas_contracts())
-    # Sumber sekunder (HN bulanan & job boards)
     all_jobs.extend(fetch_hn_freelance_gigs())
+    all_jobs.extend(fetch_himalayas_contracts())
+    all_jobs.extend(fetch_github_bounties_and_gigs())
+    # Sumber sekunder (job boards remote)
     all_jobs.extend(fetch_remotive_contracts())
     all_jobs.extend(fetch_remoteok_contracts())
     all_jobs.extend(fetch_wwr_contracts())
@@ -1265,7 +1298,7 @@ def main():
             batch_urls.add(u)
             unique_new_jobs.append(job)
 
-    # Prioritaskan proyek yang eksplisit menyebut async / part-time / project-based / advisory
+    # Prioritaskan proyek yang eksplisit menyebut async / part-time / project-based / hourly / advisory
     unique_new_jobs.sort(
         key=lambda j: bool(
             ASYNC_PRIORITY_REGEX.search(f"{j['title']} {j.get('description', '')}")
