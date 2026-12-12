@@ -63,7 +63,7 @@ FULLTIME_TITLE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Blacklist postingan pencari kerja (Reverse Job Search) & bounty/bayaran tidak bernilai (< $20 / credit)
+# Blacklist postingan pencari kerja (Reverse Job Search), bounty tidak bernilai (< $20), & AI bounty honeypot
 NOISE_LISTING_REGEX = re.compile(
     r"(?:"
     r"^\s*\[(?:seeking|for\s*hire)\]|"
@@ -75,6 +75,12 @@ NOISE_LISTING_REGEX = re.compile(
     r"\bsite\s*credit\b|"
     r"\bstore\s*credit\b|"
     r"\bswag\s*only\b|"
+    r"bounty-plaza|"
+    r"bountyscout|"
+    r"automated\s+ci\s+conformance\s+mirror|"
+    r"manual\s+pull\s+requests\s+from\s+human\s+engineers\s+are\s+not\s+reviewed|"
+    r"settlement\s+rail:|"
+    r"companion\s+quorum\s+suite|"
     r"\[deleted\]|"
     r"\[removed\]"
     r")",
@@ -334,9 +340,11 @@ def is_valid_gig(
 ) -> bool:
     combined_head = f"{header_or_title} {full_text[:1000]}"
 
-    # Buang postingan job seeker / <$20 / site credit / deleted / proxy scam sejak dini
-    if NOISE_LISTING_REGEX.search(header_or_title) or NOISE_LISTING_REGEX.search(
-        full_text[:600]
+    # Buang postingan job seeker / <$20 / site credit / deleted / proxy scam / honeypot sejak dini
+    if (
+        NOISE_LISTING_REGEX.search(url)
+        or NOISE_LISTING_REGEX.search(header_or_title)
+        or NOISE_LISTING_REGEX.search(full_text[:1000])
     ):
         return False
 
@@ -402,7 +410,7 @@ def verify_reddit_post_alive(item_url: str, max_age_seconds: int) -> bool:
         clean_url = item_url.split("?")[0].rstrip("/")
         json_url = f"{clean_url}.json"
         headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; SideGigRadar/2.3; +https://github.com)",
+            "User-Agent": "Mozilla/5.0 (compatible; SideGigRadar/2.4; +https://github.com)",
             "Accept": "application/json",
         }
         resp = requests.get(json_url, headers=headers, timeout=10)
@@ -462,7 +470,7 @@ def fetch_reddit_hiring_gigs() -> list:
     cutoff_ts = int(time.time() - max_age_seconds)
 
     mirror_headers = {
-        "User-Agent": "SideGigRadar/2.3 (personal-job-scanner; non-commercial)",
+        "User-Agent": "SideGigRadar/2.4 (personal-job-scanner; non-commercial)",
         "Accept": "application/json",
     }
 
@@ -1068,14 +1076,15 @@ def fetch_workingnomads_contracts() -> list:
 
 
 def fetch_github_bounties_and_gigs() -> list:
-    """Scout 9: Issue GitHub publik dengan bukti bounty/reward uang resmi (>= $20)."""
+    """Scout 9: Issue GitHub publik dari repo asli dengan bukti bounty/reward uang resmi (>= $20)."""
     jobs = []
+    anti_spam = '-"bounty-plaza" -"Automated CI Conformance Mirror" -"Settlement Rail:"'
     queries = [
-        "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift OR python OR automation)",
-        'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR api)',
-        'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR automation)',
-        'is:issue is:open "opire.dev" (kubernetes OR terraform OR docker OR devops OR cloud OR python)',
-        'is:issue is:open "issuehunt" (kubernetes OR terraform OR docker OR devops OR cloud OR python)',
+        f"is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift OR python OR automation) {anti_spam}",
+        f'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR api) {anti_spam}',
+        f'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR automation) {anti_spam}',
+        f'is:issue is:open "opire.dev" (kubernetes OR terraform OR docker OR devops OR cloud OR python) {anti_spam}',
+        f'is:issue is:open "issuehunt" (kubernetes OR terraform OR docker OR devops OR cloud OR python) {anti_spam}',
     ]
     seen_urls = set()
 
@@ -1108,6 +1117,11 @@ def fetch_github_bounties_and_gigs() -> list:
                 repo_url = str(item.get("repository_url") or "")
                 repo_name = "/".join(repo_url.split("/")[-2:]) if repo_url else "GitHub Repo"
 
+                # Abaikan repo aggregator/honeypot atau issue yang sudah dibanjiri spam bot (> 15 komentar)
+                if any(bad in repo_name.lower() for bad in ("bounty-plaza", "bountyscout", "bounty-hunter")):
+                    continue
+                if int(item.get("comments") or 0) > 15:
+                    continue
                 if re.search(r"\banswer\s+the\s+\d+\s+linked\s+questions?\b", title, re.IGNORECASE):
                     continue
 
@@ -1198,7 +1212,7 @@ def generate_with_fallback(
 
 
 def agent_quality_control(client, job: dict) -> dict:
-    """Karyawan 1 (QC Gatekeeper): Menilai kelayakan semua proyek freelance/part-time berbayar (private client maupun OSS)."""
+    """Karyawan 1 (QC Gatekeeper): Menilai kelayakan semua proyek freelance/part-time berbayar & menolak honeypot/scam."""
     prompt = f"""
 You are a strict QC Manager for a Senior Cloud, DevOps & Backend/Automation Side-Gig Sniper pipeline.
 The candidate holds a daytime full-time role (GMT+7 / Jakarta) and wants ANY legitimate PAID freelance, part-time, retainer, B2B contract, private client project, or verified cash/crypto bounty gig (NOT limited to open-source; private startup/business paid projects are strongly welcome, as long as they are NOT full-time jobs and NOT scams).
@@ -1212,17 +1226,18 @@ URL: {job['url']}
 Details: {job.get('description', '')[:1200]}
 
 Hard Rejection Rules (MUST score 1-3 and approved: false):
+- AI bounty honeypot / mirror / spam aggregator repos (e.g., repos like "bounty-plaza", issues mentioning "Automated CI Conformance Mirror", "manual pull requests from human engineers are not reviewed", "Coin Reward", or listing multiple payment platforms together like "algora.io / polar.sh / opire.dev").
 - Any full-time role (40 hrs/week, permanent employee, Staff/Principal/Lead full-time position).
 - Work proxy scams or identity-sharing schemes (e.g., anonymous Reddit accounts offering $50-$100+/hr for generic consulting without naming a verifiable company, website, or official business contact).
 - Deleted, empty, or vague posts lacking concrete technical scope and verifiable client identity.
-- Regular open-source GitHub issues that do NOT explicitly mention a cash/crypto bounty amount (>= $25) or an official bounty platform (Algora, Polar, Opire, IssueHunt).
+- Regular open-source GitHub issues in genuine software repos that do NOT explicitly mention a real cash/crypto bounty amount (>= $25) or a single official bounty platform (Algora, Polar, Opire, IssueHunt).
 - Postings from job seekers ("Seeking...", "For hire", "Looking for a role").
 - Unpaid, volunteer, internship, equity-only, revenue-share, deferred payment, $0 bounties, or trivial rewards (< $25 USD or store/site credits).
 - Link-farm/aggregator post, talent agency ad, hidden country restrictions (US/EU/UK only), or requires BYOK paid subscriptions.
 
 Scoring Criteria (1-10):
 - Give 8-10 IF:
-  1) Clearly a legitimate, verifiable private client, startup, or project offering PAID freelance, part-time, hourly, fixed-price project, retainer, or verified bounty (>= $25) safe alongside a daytime full-time job (<= 20 hrs/week or async/milestone-based).
+  1) Clearly a legitimate, verifiable private client, startup, or real software project offering PAID freelance, part-time, hourly, fixed-price project, retainer, or verified bounty (>= $25) safe alongside a daytime full-time job (<= 20 hrs/week or async/milestone-based).
   2) Globally remote-friendly (open to APAC/Indonesia, async-first).
   3) Does NOT require paying out-of-pocket for AI subscriptions/API keys (no BYOK).
   4) Clear technical scope matching Cloud/K8s/Terraform/CI-CD/Linux/SRE/Backend/Python/Automation/Data pipelines.
