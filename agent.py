@@ -1078,13 +1078,17 @@ def fetch_workingnomads_contracts() -> list:
 def fetch_github_bounties_and_gigs() -> list:
     """Scout 9: Issue GitHub publik dari repo asli dengan bukti bounty/reward uang resmi (>= $20)."""
     jobs = []
-    anti_spam = '-"bounty-plaza" -"Automated CI Conformance Mirror" -"Settlement Rail:"'
+    # Pecah query agar maksimal 3 operator OR per request (menghindari 422 GitHub Search API)
+    # Filter anti-spam (bounty-plaza, mirror, settlement rail) sudah ditangani NOISE_LISTING_REGEX di Python
     queries = [
-        f"is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker OR devops OR openshift OR python OR automation) {anti_spam}",
-        f'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR api) {anti_spam}',
-        f'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops OR cloud OR python OR automation) {anti_spam}',
-        f'is:issue is:open "opire.dev" (kubernetes OR terraform OR docker OR devops OR cloud OR python) {anti_spam}',
-        f'is:issue is:open "issuehunt" (kubernetes OR terraform OR docker OR devops OR cloud OR python) {anti_spam}',
+        "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker)",
+        "is:issue is:open label:bounty (devops OR openshift OR python OR automation)",
+        'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops)',
+        'is:issue is:open "algora.io" (cloud OR python OR api)',
+        'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops)',
+        'is:issue is:open "polar.sh" (cloud OR python OR automation)',
+        'is:issue is:open "opire.dev" (kubernetes OR terraform OR devops OR python)',
+        'is:issue is:open "issuehunt" (kubernetes OR terraform OR devops OR python)',
     ]
     seen_urls = set()
 
@@ -1142,7 +1146,7 @@ def fetch_github_bounties_and_gigs() -> list:
                             "matches": matched,
                             "description": body or title,
                         })
-            time.sleep(1.5)
+            time.sleep(2.0)
         except Exception as e:
             print(f"[-] GitHub Bounty error: {e}")
 
