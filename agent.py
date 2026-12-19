@@ -96,13 +96,13 @@ PROXY_SCAM_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Bukti bahwa issue GitHub benar-benar memiliki hadiah uang >= $20 atau platform bounty resmi
+# Bukti bahwa issue GitHub benar-benar memiliki hadiah uang riil >= $20 / stablecoin utama (bukan sekadar link dokumentasi SDK)
 BOUNTY_PROOF_REGEX = re.compile(
     r"(?:"
-    r"\$\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\b|"
-    r"€\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\b|"
-    r"\b(?:algora\.io|issuehunt\.io|polar\.sh|opire\.dev|gitcoin\.co|bountysource)\b|"
-    r"\b(?:bounty|reward|prize)\s*(?:of|:|-|is)?\s*(?:usdt|usdc|\$|€)\s*(?:[2-9]\d|[1-9]\d{2,})"
+    r"(?:bounty|reward|prize|💎|💰)\s*(?:of|:|-|is|amount)?\s*(?:\$|€|usdt|usdc)\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\b|"
+    r"(?:\$|€)\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\s*(?:usd|eur|bounty|reward|prize)\b|"
+    r"\[\s*(?:\$|€)\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*\s*\]|"
+    r"(?:algora\.io|opire\.dev|issuehunt\.io|polar\.sh)/[^\s]*bounty"
     r")",
     re.IGNORECASE,
 )
@@ -1076,19 +1076,17 @@ def fetch_workingnomads_contracts() -> list:
 
 
 def fetch_github_bounties_and_gigs() -> list:
-    """Scout 9: Issue GitHub publik dari repo asli dengan bukti bounty/reward uang resmi (>= $20)."""
+    """Scout 9: Issue GitHub publik dari repo asli dengan label bounty & bukti reward uang riil (>= $20)."""
     jobs = []
     # Pecah query agar maksimal 3 operator OR per request (menghindari 422 GitHub Search API)
-    # Filter anti-spam (bounty-plaza, mirror, settlement rail) sudah ditangani NOISE_LISTING_REGEX di Python
+    # Semua query mewajibkan label:bounty atau platform bounty resmi agar tidak kena false positive SDK billing
     queries = [
         "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker)",
         "is:issue is:open label:bounty (devops OR openshift OR python OR automation)",
-        'is:issue is:open "algora.io" (kubernetes OR terraform OR docker OR devops)',
-        'is:issue is:open "algora.io" (cloud OR python OR api)',
-        'is:issue is:open "polar.sh" (kubernetes OR terraform OR docker OR devops)',
-        'is:issue is:open "polar.sh" (cloud OR python OR automation)',
-        'is:issue is:open "opire.dev" (kubernetes OR terraform OR devops OR python)',
-        'is:issue is:open "issuehunt" (kubernetes OR terraform OR devops OR python)',
+        'is:issue is:open label:bounty "algora.io"',
+        'is:issue is:open label:bounty "polar.sh"',
+        'is:issue is:open label:bounty "opire.dev"',
+        'is:issue is:open label:bounty "issuehunt"',
     ]
     seen_urls = set()
 
@@ -1129,9 +1127,10 @@ def fetch_github_bounties_and_gigs() -> list:
                 if re.search(r"\banswer\s+the\s+\d+\s+linked\s+questions?\b", title, re.IGNORECASE):
                     continue
 
-                has_bounty_proof = bool(BOUNTY_PROOF_REGEX.search(f"{title}\n{body}"))
+                # Wajib ada label bounty DAN bukti nominal USD/EUR/stablecoin >= $20 (menghindari token aneh seperti JNZ)
                 has_bounty_label = any("bounty" in lbl or "$" in lbl for lbl in labels)
-                if not (has_bounty_proof or has_bounty_label):
+                has_bounty_proof = bool(BOUNTY_PROOF_REGEX.search(f"{title}\n{body}"))
+                if not (has_bounty_label and has_bounty_proof):
                     continue
 
                 if is_valid_gig(title, body, is_freelance_board=True, url=item_url):
@@ -1230,6 +1229,8 @@ URL: {job['url']}
 Details: {job.get('description', '')[:1200]}
 
 Hard Rejection Rules (MUST score 1-3 and approved: false):
+- GitHub issues that merely integrate Polar/Algora/Opire as a product feature/billing SDK without an explicit bounty label or cash reward amount.
+- Rewards paid in obscure/custom project crypto tokens (anything other than USD, EUR, USDC, USDT, ETH, or BTC).
 - AI bounty honeypot / mirror / spam aggregator repos (e.g., repos like "bounty-plaza", issues mentioning "Automated CI Conformance Mirror", "manual pull requests from human engineers are not reviewed", "Coin Reward", or listing multiple payment platforms together like "algora.io / polar.sh / opire.dev").
 - Any full-time role (40 hrs/week, permanent employee, Staff/Principal/Lead full-time position).
 - Work proxy scams or identity-sharing schemes (e.g., anonymous Reddit accounts offering $50-$100+/hr for generic consulting without naming a verifiable company, website, or official business contact).
