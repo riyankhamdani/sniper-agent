@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import html
 import json
 import os
@@ -17,8 +19,14 @@ STATE_FILE = "seen_urls.json"
 
 # Ambang batas skor QC minimal untuk dikirim ke Telegram (7 = bagus & realistis, 8+ = ideal)
 MIN_QC_SCORE = 7
-# Maksimal umur postingan (hari) agar tidak menarik arsip basi berbulan-bulan lalu
+# Maksimal umur postingan (hari) — kini berlaku konsisten di semua scout
 MAX_POST_AGE_DAYS = 14
+# Minimal bounty/reward uang riil (USD/EUR/stablecoin) — sinkron antara regex & QC prompt
+MIN_BOUNTY_USD = 25
+# Maksimal kandidat yang dievaluasi AI per run
+MAX_EVAL_PER_RUN = 12
+# Maksimal riwayat URL yang disimpan (FIFO, urutan lama dibuang lebih dulu)
+MAX_SEEN_URLS = 1500
 
 HEADERS = {
     "User-Agent": (
@@ -28,7 +36,7 @@ HEADERS = {
     "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
 }
 
-# Menangkap nama jabatan MAUPUN stack teknis & kebutuhan proyek freelance berbayar (Cloud, DevOps, Backend, Automation, Data)
+# Menangkap nama jabatan MAUPUN stack teknis & kebutuhan proyek freelance/part-time berbayar
 INFRA_ROLE_REGEX = re.compile(
     r"\b("
     r"devops|sre|site reliability|platform engineer|infrastructure|infra|"
@@ -45,15 +53,20 @@ INFRA_ROLE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Blacklist role non-teknis, agregator link-farm, unpaid/equity, atau role client-facing berat sync
-EXCLUDE_ROLES_REGEX = re.compile(
-    r"(?:\b(?:business development|sales|account"
-    r" executive|marketing|recruiter|product"
-    r" manager|frontend|react|mobile|ios|android|designer|ui/ux|commission[\s-]?only|equity[\s-]?only|"
-    r"unpaid|volunteer|intern|internship|rev[\s-]?share|revenue[\s-]?share|deferred\s+pay(?:ment)?|"
+# Role non-target & link-farm (HANYA dicek di judul/header agar deskripsi DevOps tidak ikut terbuang)
+EXCLUDE_TITLE_ROLES_REGEX = re.compile(
+    r"(?:\b(?:business development|sales|account executive|marketing|recruiter|"
+    r"product manager|frontend|react|mobile|ios|android|designer|ui/ux|"
     r"forward deployed|solutions engineer|customer engineer|field engineer)\b|"
     r"\b\d+\+\s+(?:devops|tech|remote)\s+jobs\b|"
     r"\bjobs\s+that\s+opened\b)",
+    re.IGNORECASE,
+)
+
+# Dealbreaker kompensasi / tipe kerja (dicek di judul maupun pembuka deskripsi)
+EXCLUDE_DEALBREAKER_REGEX = re.compile(
+    r"\b(?:commission[\s-]?only|equity[\s-]?only|unpaid|volunteer|intern|internship|"
+    r"rev[\s-]?share|revenue[\s-]?share|deferred\s+pay(?:ment)?)\b",
     re.IGNORECASE,
 )
 
@@ -63,15 +76,17 @@ FULLTIME_TITLE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Blacklist postingan pencari kerja (Reverse Job Search), bounty tidak bernilai (< $20), & AI bounty honeypot
+# Blacklist job seeker, reward < $25 (tanpa salah membunuh $5,000 / $12k / $1.500 / range $15-$40), & honeypot
 NOISE_LISTING_REGEX = re.compile(
     r"(?:"
     r"^\s*\[(?:seeking|for\s*hire)\]|"
     r"\bfor\s+hire\b|"
     r"\b\d{2}\s*[mf]\b.*\blooking\s+for\b|"
     r"\blooking\s+for\s+(?:a\s+|an\s+)?(?:remote|it|devops|cloud|sysadmin|full[\s-]?time|part[\s-]?time|entry[\s-]?level|junior|senior)?\s*(?:position|role|job|opportunity|work)\b|"
-    r"\[\s*\$\s*0\s*\]|"
-    r"\$\s*(?:0|[1-9]|1[0-9])(?:\.\d+)?\s*(?:site\s*credit|credit|bounty|budget|hr|hour)?\b|"
+    r"\[\s*\$\s*(?:0|[1-9]|1\d|2[0-4])(?:\.\d{1,2})?\s*\]|"
+    r"(?<!\w)\$\s*(?:0|[1-9]|1\d|2[0-4])(?:\.\d{1,2})?"
+    r"(?![\d,kKmM]|\.\d{3}|\s*(?:[-–]|\bto\b)\s*\$?(?:2[5-9]|[3-9]\d|\d{3,}))"
+    r"(?:\s*(?:site\s*credit|credit|bounty|budget|usd|eur)|(?:\s*/\s*|\s+per\s+)(?:hr|hour))\b|"
     r"\bsite\s*credit\b|"
     r"\bstore\s*credit\b|"
     r"\bswag\s*only\b|"
@@ -96,14 +111,18 @@ PROXY_SCAM_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Bukti bahwa issue GitHub benar-benar memiliki hadiah uang riil >= $20 / stablecoin utama (bukan sekadar link dokumentasi SDK)
+# Nominal >= $25 (termasuk format ribuan koma seperti 1,000 / 12,500)
+_BOUNTY_AMOUNT = r"(?:2[5-9]|[3-9]\d|[1-9]\d{2,}|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d{1,2})?"
+
+# Bukti issue GitHub benar-benar memiliki hadiah uang riil >= $25 / stablecoin utama
 BOUNTY_PROOF_REGEX = re.compile(
-    r"(?:"
-    r"(?:bounty|reward|prize|💎|💰)\s*(?:of|:|-|is|amount)?\s*(?:\$|€|usdt|usdc)\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\b|"
-    r"(?:\$|€)\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*(?:\.\d{2})?\s*(?:usd|eur|bounty|reward|prize)\b|"
-    r"\[\s*(?:\$|€)\s*(?:[2-9]\d|[1-9]\d{2,})(?:,\d{3})*\s*\]|"
-    r"(?:algora\.io|opire\.dev|issuehunt\.io|polar\.sh)/[^\s]*bounty"
-    r")",
+    rf"(?:"
+    rf"(?:bounty|reward|prize|💎|💰)\s*(?:of|:|-|is|amount)?\s*(?:\$|€|usdt|usdc)\s*{_BOUNTY_AMOUNT}\b|"
+    rf"(?:bounty|reward|prize|💎|💰)\s*(?:of|:|-|is|amount)?\s*{_BOUNTY_AMOUNT}\s*(?:usd|eur|usdt|usdc)\b|"
+    rf"(?:\$|€)\s*{_BOUNTY_AMOUNT}\s*(?:usd|eur|bounty|reward|prize)\b|"
+    rf"(?:[\[\(])\s*(?:\$|€)\s*{_BOUNTY_AMOUNT}\s*(?:[\]\)])|"
+    rf"(?:algora\.io|opire\.dev|issuehunt\.io|polar\.sh)/[^\s]*bounty"
+    rf")",
     re.IGNORECASE,
 )
 
@@ -129,9 +148,20 @@ HEAVY_COMMITMENT_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Prioritas tinggi untuk side-gig async / fleksibel
+# Prioritas tinggi untuk sinyal freelance / part-time / async (kata umum seperti "setup"/"audit" diperketat)
 ASYNC_PRIORITY_REGEX = re.compile(
-    r"\b(async|asynchronous|part[\s-]?time|fractional|advisory|project[\s-]?based|retainer|bounty|flexible\s+hours|weekend|audit|setup|migration|one[\s-]?off|quick\s+fix|hourly|fixed[\s-]?price)\b",
+    r"\b("
+    r"async|asynchronous|part[\s-]?time|fractional|advisory|project[\s-]?based|"
+    r"retainer|bounty|flexible\s+hours|weekend|one[\s-]?off|quick\s+fix|"
+    r"hourly|fixed[\s-]?price|fixed[\s-]?budget|milestone|"
+    r"security\s+audit|infra(?:structure)?\s+audit|cloud\s+migration\s+project"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Sinyal eksplisit freelance/part-time untuk prioritas ranking di atas kontrak umum
+FREELANCE_PARTTIME_REGEX = re.compile(
+    r"\b(freelance(?:r)?|part[\s-]?time|fractional|retainer|side[\s-]?gig|project[\s-]?based|hourly|fixed[\s-]?price|bounty)\b",
     re.IGNORECASE,
 )
 
@@ -237,21 +267,71 @@ NO_CONTRACT_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+# Token kata kunci model non-teks yang dilewati saat auto-discovery Gemini
+NON_TEXT_MODEL_KEYWORDS = (
+    "embedding",
+    "tts",
+    "audio",
+    "image",
+    "live",
+    "gemma",
+    "aqa",
+    "veo",
+    "imagen",
+    "learnlm",
+    "robotics",
+    "computer-use",
+)
 
-def load_seen_urls() -> set:
+
+def parse_date_and_check_fresh(
+    raw_val, max_age_days: int = MAX_POST_AGE_DAYS
+) -> tuple[str, bool]:
+    """Mem-parsing timestamp Unix, ISO 8601, atau RFC 2822 RSS dan memvalidasi umur postingan."""
+    if raw_val is None or str(raw_val).strip() == "":
+        return "", True
+
+    dt = None
+    try:
+        if isinstance(raw_val, (int, float)) or re.fullmatch(
+            r"\d{10,13}", str(raw_val).strip()
+        ):
+            ts = float(raw_val)
+            if ts > 1e12:
+                ts /= 1000.0
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        else:
+            s = str(raw_val).strip()
+            if re.match(r"^\d{4}-\d{2}-\d{2}", s):
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            else:
+                dt = parsedate_to_datetime(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return str(raw_val)[:10], True
+
+    age_seconds = (datetime.now(timezone.utc) - dt).total_seconds()
+    return dt.strftime("%Y-%m-%d"), age_seconds <= (max_age_days * 86400)
+
+
+def load_seen_urls() -> list:
+    """Memuat riwayat URL secara berurutan (FIFO) agar pemangkasan hanya membuang URL terlama."""
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r") as f:
-                return set(json.load(f))
+                data = json.load(f)
+                if isinstance(data, list):
+                    return list(dict.fromkeys(str(u) for u in data if u))
         except Exception as e:
             print(f"[!] Gagal membaca {STATE_FILE}: {e}")
-    return set()
+    return []
 
 
-def save_seen_urls(seen_urls: set):
-    urls_to_save = list(seen_urls)[-1500:]
+def save_seen_urls(seen_urls: list):
+    ordered_unique = list(dict.fromkeys(seen_urls))[-MAX_SEEN_URLS:]
     with open(STATE_FILE, "w") as f:
-        json.dump(urls_to_save, f, indent=2)
+        json.dump(ordered_unique, f, indent=2)
 
 
 def _send_single_telegram_chunk(url: str, chat_id: str, text: str) -> bool:
@@ -266,7 +346,13 @@ def _send_single_telegram_chunk(url: str, chat_id: str, text: str) -> bool:
         if resp.status_code != 200:
             print(f"[!] Gagal kirim HTML ({resp.text[:120]}), fallback teks biasa...")
             payload.pop("parse_mode")
-            payload["text"] = re.sub(r"<[^>]+>", "", text)[:4000]
+            # Pertahankan URL di fallback teks biasa agar link apply tidak hilang
+            plain = re.sub(
+                r"<a\s+href=['\"]([^'\"]+)['\"]>([^<]+)</a>",
+                lambda m: f"{html.unescape(m.group(2))} ({html.unescape(m.group(1))})",
+                text,
+            )
+            payload["text"] = html.unescape(re.sub(r"<[^>]+>", "", plain))[:4000]
             resp = requests.post(url, json=payload, timeout=15)
             if resp.status_code != 200:
                 print(f"[!] Fallback teks biasa gagal: {resp.text[:120]}")
@@ -340,7 +426,7 @@ def is_valid_gig(
 ) -> bool:
     combined_head = f"{header_or_title} {full_text[:1000]}"
 
-    # Buang postingan job seeker / <$20 / site credit / deleted / proxy scam / honeypot sejak dini
+    # Buang job seeker, reward < $25, site credit, deleted, proxy scam, & honeypot
     if (
         NOISE_LISTING_REGEX.search(url)
         or NOISE_LISTING_REGEX.search(header_or_title)
@@ -358,7 +444,7 @@ def is_valid_gig(
     ):
         return False
 
-    # Tolak jabatan korporat struktural (Staff, Principal, Director, dll.) jika tidak eksplisit async/part-time
+    # Tolak jabatan korporat struktural jika tidak eksplisit async/part-time
     if FULLTIME_TITLE_REGEX.search(header_or_title) and not ASYNC_PRIORITY_REGEX.search(
         combined_head
     ):
@@ -387,9 +473,10 @@ def is_valid_gig(
     if BYOK_EXCLUDE_REGEX.search(combined_head) or BYOK_EXCLUDE_REGEX.search(full_text):
         return False
 
-    if EXCLUDE_ROLES_REGEX.search(header_or_title) or EXCLUDE_ROLES_REGEX.search(
-        full_text[:600]
-    ):
+    # Cek role non-target HANYA di judul/header, dealbreaker bayaran di judul + pembuka
+    if EXCLUDE_TITLE_ROLES_REGEX.search(header_or_title):
+        return False
+    if EXCLUDE_DEALBREAKER_REGEX.search(combined_head):
         return False
 
     if not INFRA_ROLE_REGEX.search(f"{header_or_title} {full_text[:1500]}"):
@@ -398,7 +485,6 @@ def is_valid_gig(
     if not is_freelance_board:
         if NO_CONTRACT_REGEX.search(full_text):
             return False
-        # Periksa sinyal kontrak/freelance/part-time/paid di judul maupun isi deskripsi
         return bool(CONTRACT_REGEX.search(f"{header_or_title} {full_text}"))
 
     return True
@@ -406,11 +492,15 @@ def is_valid_gig(
 
 def verify_reddit_post_alive(item_url: str, max_age_seconds: int) -> bool:
     """Memastikan postingan Reddit belum dihapus ([deleted]/[removed]), tidak di-banned, dan masih baru."""
+    # Hindari request .json pada URL redirect non-Reddit (mis. fallback Google News RSS)
+    if "reddit.com/r/" not in item_url.lower() or "/comments/" not in item_url.lower():
+        return True
+
     try:
         clean_url = item_url.split("?")[0].rstrip("/")
         json_url = f"{clean_url}.json"
         headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; SideGigRadar/2.4; +https://github.com)",
+            "User-Agent": "Mozilla/5.0 (compatible; SideGigRadar/2.5; +https://github.com)",
             "Accept": "application/json",
         }
         resp = requests.get(json_url, headers=headers, timeout=10)
@@ -470,17 +560,23 @@ def fetch_reddit_hiring_gigs() -> list:
     cutoff_ts = int(time.time() - max_age_seconds)
 
     mirror_headers = {
-        "User-Agent": "SideGigRadar/2.4 (personal-job-scanner; non-commercial)",
+        "User-Agent": "SideGigRadar/2.5 (personal-job-scanner; non-commercial)",
         "Accept": "application/json",
     }
 
     def _process_post(
-        sub: str, title: str, body: str, author: str, item_url: str, created_ts: int
+        sub: str,
+        title: str,
+        body: str,
+        author: str,
+        item_url: str,
+        raw_date,
     ):
         if not item_url or item_url in seen_post_urls:
             return
 
-        if created_ts and created_ts < cutoff_ts:
+        date_str, is_fresh = parse_date_and_check_fresh(raw_date)
+        if not is_fresh:
             return
         if not author or author.strip().lower() in ("[deleted]", "[removed]", "automoderator"):
             return
@@ -500,11 +596,6 @@ def fetch_reddit_hiring_gigs() -> list:
                 if not verify_reddit_post_alive(item_url, max_age_seconds):
                     return
                 seen_post_urls.add(item_url)
-                date_str = (
-                    time.strftime("%Y-%m-%d", time.gmtime(created_ts))
-                    if created_ts
-                    else ""
-                )
                 jobs.append({
                     "source": f"Reddit r/{sub}",
                     "title": title,
@@ -593,6 +684,7 @@ def fetch_reddit_hiring_gigs() -> list:
                     raw_title = html.unescape(item.findtext("title") or "").strip()
                     title = re.sub(r"\s*-\s*Reddit$", "", raw_title).strip()
                     raw_desc = html.unescape(item.findtext("description") or "")
+                    pub_date = item.findtext("pubDate") or ""
                     link_match = re.search(
                         r'href="(https://www\.reddit\.com/r/[^"]+)"', raw_desc
                     )
@@ -602,7 +694,7 @@ def fetch_reddit_hiring_gigs() -> list:
                         else (item.findtext("link") or "").strip()
                     )
                     body = re.sub(r"<[^>]+>", " ", raw_desc).strip()
-                    _process_post(sub, title, body, "reddit_client", item_url, 0)
+                    _process_post(sub, title, body, "reddit_client", item_url, pub_date)
                 fetched = True
             except Exception as e:
                 errors.append(f"GNews: {e}")
@@ -626,6 +718,10 @@ def fetch_himalayas_contracts() -> list:
         res = resp.json()
 
         for item in res.get("jobs", []):
+            date_str, is_fresh = parse_date_and_check_fresh(item.get("pubDate"))
+            if not is_fresh:
+                continue
+
             emp_type = str(item.get("employmentType") or "").lower()
             title = str(item.get("title") or "").strip()
             desc = re.sub(
@@ -663,7 +759,7 @@ def fetch_himalayas_contracts() -> list:
                         "title": title,
                         "company": str(item.get("companyName") or "Client").strip(),
                         "url": item_url,
-                        "date": str(item.get("pubDate") or "")[:10],
+                        "date": date_str,
                         "matches": matched,
                         "description": desc[:1500],
                     })
@@ -675,7 +771,7 @@ def fetch_himalayas_contracts() -> list:
 
 
 def fetch_hn_freelance_gigs() -> list:
-    """Scout 3: Scan thread 'Seeking Freelancer' & proyek kontrak berbayar di Hacker News."""
+    """Scout 3: Scan thread 'Seeking Freelancer' & proyek kontrak/part-time terbaru di Hacker News."""
     jobs = []
     try:
         url = "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=15"
@@ -683,14 +779,19 @@ def fetch_hn_freelance_gigs() -> list:
         resp.raise_for_status()
         hits = resp.json().get("hits", [])
 
-        target_stories = [
-            h
-            for h in hits
-            if "freelancer" in h.get("title", "").lower()
-            or "hiring" in h.get("title", "").lower()
-        ]
+        target_stories = []
+        for h in hits:
+            st = h.get("title", "").lower()
+            if "freelancer" not in st and "hiring" not in st:
+                continue
+            # Thread bulanan tetap aktif ~35-45 hari; komentarnya tetap difilter MAX_POST_AGE_DAYS
+            _, story_recent = parse_date_and_check_fresh(
+                h.get("created_at"), max_age_days=45
+            )
+            if story_recent:
+                target_stories.append(h)
 
-        for story in target_stories[:5]:
+        for story in target_stories[:4]:
             story_id = story["objectID"]
             story_title = story.get("title", "").lower()
             is_freelancer_thread = "freelancer" in story_title
@@ -710,6 +811,10 @@ def fetch_hn_freelance_gigs() -> list:
 
             for hit in c_resp.json().get("hits", []):
                 if str(hit.get("parent_id")) != str(story_id):
+                    continue
+
+                date_str, is_fresh = parse_date_and_check_fresh(hit.get("created_at"))
+                if not is_fresh:
                     continue
 
                 raw_html = hit.get("comment_text", "")
@@ -749,7 +854,7 @@ def fetch_hn_freelance_gigs() -> list:
                             "title": snippet,
                             "company": hit.get("author", "HN Client"),
                             "url": item_url,
-                            "date": hit.get("created_at", "")[:10],
+                            "date": date_str,
                             "matches": matched_skills,
                             "description": clean_text[:1500],
                         })
@@ -761,7 +866,7 @@ def fetch_hn_freelance_gigs() -> list:
 
 
 def fetch_remotive_contracts() -> list:
-    """Scout 4: Proyek kontrak/B2B DevOps, Software & Data dari Remotive."""
+    """Scout 4: Proyek kontrak/B2B/part-time DevOps, Software & Data dari Remotive."""
     jobs = []
     categories = ["devops", "software-dev", "data"]
     seen_ids = set()
@@ -777,6 +882,12 @@ def fetch_remotive_contracts() -> list:
                 if job_id in seen_ids:
                     continue
                 seen_ids.add(job_id)
+
+                date_str, is_fresh = parse_date_and_check_fresh(
+                    item.get("publication_date")
+                )
+                if not is_fresh:
+                    continue
 
                 job_type = str(item.get("job_type") or "").lower()
                 title = str(item.get("title") or "").strip()
@@ -815,11 +926,11 @@ def fetch_remotive_contracts() -> list:
                     matched = extract_matched_skills(f"{title} {desc}")
                     if matched:
                         jobs.append({
-                            "source": f"Remotive ({job_type.title() or 'Contract'})",
+                            "source": f"Remotive ({job_type.replace('_', ' ').title() or 'Contract'})",
                             "title": title,
                             "company": str(item.get("company_name") or "Client").strip(),
                             "url": item_url,
-                            "date": str(item.get("publication_date") or "")[:10],
+                            "date": date_str,
                             "matches": matched,
                             "description": desc[:1500],
                         })
@@ -831,7 +942,7 @@ def fetch_remotive_contracts() -> list:
 
 
 def fetch_remoteok_contracts() -> list:
-    """Scout 5: Listing kontrak/freelance dari feed utama RemoteOK API."""
+    """Scout 5: Listing kontrak/freelance/part-time dari feed utama RemoteOK API."""
     jobs = []
     try:
         url = "https://remoteok.com/api"
@@ -841,12 +952,20 @@ def fetch_remoteok_contracts() -> list:
         listings = res[1:] if isinstance(res, list) and len(res) > 1 else []
 
         for item in listings[:150]:
+            date_str, is_fresh = parse_date_and_check_fresh(
+                item.get("date") or item.get("epoch")
+            )
+            if not is_fresh:
+                continue
+
             title = str(item.get("position") or "").strip()
             tags = " ".join(str(t) for t in item.get("tags", [])).lower()
             desc = re.sub(r"<[^>]+>", " ", str(item.get("description") or ""))
             location = str(item.get("location") or "").lower()
+            # Coba ambil apply_url langsung lebih dulu sebelum URL RemoteOK
             item_url = str(
-                item.get("url")
+                item.get("apply_url")
+                or item.get("url")
                 or f"https://remoteok.com/remote-jobs/{item.get('id')}"
             )
 
@@ -872,12 +991,17 @@ def fetch_remoteok_contracts() -> list:
             ):
                 matched = extract_matched_skills(f"{title} {tags} {desc}")
                 if matched:
+                    label = (
+                        "RemoteOK (Part-Time/Freelance)"
+                        if any(t in tags for t in ["part-time", "part time", "freelance"])
+                        else "RemoteOK (Contract)"
+                    )
                     jobs.append({
-                        "source": "RemoteOK (Contract)",
+                        "source": label,
                         "title": title,
                         "company": str(item.get("company") or "Client").strip(),
                         "url": item_url,
-                        "date": str(item.get("date") or "")[:10],
+                        "date": date_str,
                         "matches": matched,
                         "description": desc[:1500],
                     })
@@ -889,7 +1013,7 @@ def fetch_remoteok_contracts() -> list:
 
 
 def fetch_wwr_contracts() -> list:
-    """Scout 6: Kontrak DevOps & Programming dari RSS WeWorkRemotely."""
+    """Scout 6: Kontrak/part-time DevOps & Programming dari RSS WeWorkRemotely."""
     jobs = []
     feeds = [
         "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss",
@@ -904,6 +1028,13 @@ def fetch_wwr_contracts() -> list:
             items = re.findall(r"<item>(.*?)</item>", res.text, re.DOTALL)
 
             for raw_item in items[:60]:
+                pub_m = re.search(r"<pubDate>(.*?)</pubDate>", raw_item, re.DOTALL)
+                date_str, is_fresh = parse_date_and_check_fresh(
+                    pub_m.group(1).strip() if pub_m else ""
+                )
+                if not is_fresh:
+                    continue
+
                 title_m = re.search(
                     r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>",
                     raw_item,
@@ -945,13 +1076,13 @@ def fetch_wwr_contracts() -> list:
                     matched = extract_matched_skills(f"{title} {desc}")
                     if matched:
                         jobs.append({
-                            "source": "WeWorkRemotely (Contract)",
+                            "source": f"WeWorkRemotely ({job_type.title() or 'Contract'})",
                             "title": title,
                             "company": (
                                 title.split(":")[0].strip() if ":" in title else "WWR Client"
                             ),
                             "url": link,
-                            "date": "",
+                            "date": date_str,
                             "matches": matched,
                             "description": desc[:1500],
                         })
@@ -963,7 +1094,7 @@ def fetch_wwr_contracts() -> list:
 
 
 def fetch_jobicy_contracts() -> list:
-    """Scout 7: Listing kontrak/freelance DevOps, Cloud & Python dari Jobicy API."""
+    """Scout 7: Listing kontrak/freelance/part-time DevOps, Cloud & Python dari Jobicy API."""
     jobs = []
     seen_urls = set()
     for tag in ["devops", "cloud", "sysadmin", "python"]:
@@ -977,6 +1108,10 @@ def fetch_jobicy_contracts() -> list:
                 if not item_url or item_url in seen_urls:
                     continue
                 seen_urls.add(item_url)
+
+                date_str, is_fresh = parse_date_and_check_fresh(item.get("pubDate"))
+                if not is_fresh:
+                    continue
 
                 title = str(item.get("jobTitle") or "").strip()
                 job_type = (
@@ -1010,11 +1145,11 @@ def fetch_jobicy_contracts() -> list:
                     matched = extract_matched_skills(f"{title} {desc}")
                     if matched:
                         jobs.append({
-                            "source": "Jobicy (Contract)",
+                            "source": f"Jobicy ({job_type.title() or 'Contract'})",
                             "title": title,
                             "company": str(item.get("companyName") or "Client").strip(),
                             "url": item_url,
-                            "date": str(item.get("pubDate") or "")[:10],
+                            "date": date_str,
                             "matches": matched,
                             "description": desc[:1500],
                         })
@@ -1026,7 +1161,7 @@ def fetch_jobicy_contracts() -> list:
 
 
 def fetch_workingnomads_contracts() -> list:
-    """Scout 8: Listing kontrak DevOps & Development dari Working Nomads API."""
+    """Scout 8: Listing kontrak/part-time DevOps & Development dari Working Nomads API."""
     jobs = []
     try:
         url = "https://www.workingnomads.com/api/exposed_jobs/"
@@ -1036,6 +1171,10 @@ def fetch_workingnomads_contracts() -> list:
         for item in resp.json()[:200]:
             cat = str(item.get("category_name") or "").lower()
             if "devops" not in cat and "system" not in cat and "development" not in cat:
+                continue
+
+            date_str, is_fresh = parse_date_and_check_fresh(item.get("pub_date"))
+            if not is_fresh:
                 continue
 
             title = str(item.get("title") or "").strip()
@@ -1064,7 +1203,7 @@ def fetch_workingnomads_contracts() -> list:
                         "title": title,
                         "company": str(item.get("company_name") or "Client").strip(),
                         "url": item_url,
-                        "date": str(item.get("pub_date") or "")[:10],
+                        "date": date_str,
                         "matches": matched,
                         "description": desc[:1500],
                     })
@@ -1076,17 +1215,19 @@ def fetch_workingnomads_contracts() -> list:
 
 
 def fetch_github_bounties_and_gigs() -> list:
-    """Scout 9: Issue GitHub publik dari repo asli dengan label bounty & bukti reward uang riil (>= $20)."""
+    """Scout 9: Issue GitHub publik segar dengan label bounty & bukti reward uang riil (>= $25)."""
     jobs = []
-    # Pecah query agar maksimal 3 operator OR per request (menghindari 422 GitHub Search API)
-    # Semua query mewajibkan label:bounty atau platform bounty resmi agar tidak kena false positive SDK billing
+    cutoff_date = (
+        datetime.now(timezone.utc) - timedelta(days=MAX_POST_AGE_DAYS)
+    ).strftime("%Y-%m-%d")
+
     queries = [
-        "is:issue is:open label:bounty (kubernetes OR terraform OR helm OR docker)",
-        "is:issue is:open label:bounty (devops OR openshift OR python OR automation)",
-        'is:issue is:open label:bounty "algora.io"',
-        'is:issue is:open label:bounty "polar.sh"',
-        'is:issue is:open label:bounty "opire.dev"',
-        'is:issue is:open label:bounty "issuehunt"',
+        f"is:issue is:open label:bounty created:>={cutoff_date} (kubernetes OR terraform OR helm OR docker)",
+        f"is:issue is:open label:bounty created:>={cutoff_date} (devops OR openshift OR python OR automation)",
+        f'is:issue is:open label:bounty created:>={cutoff_date} "algora.io"',
+        f'is:issue is:open label:bounty created:>={cutoff_date} "polar.sh"',
+        f'is:issue is:open label:bounty created:>={cutoff_date} "opire.dev"',
+        f'is:issue is:open label:bounty created:>={cutoff_date} "issuehunt"',
     ]
     seen_urls = set()
 
@@ -1113,23 +1254,39 @@ def fetch_github_bounties_and_gigs() -> list:
                     continue
                 seen_urls.add(item_url)
 
+                date_str, is_fresh = parse_date_and_check_fresh(item.get("created_at"))
+                if not is_fresh:
+                    continue
+
                 title = str(item.get("title") or "").strip()
                 body = str(item.get("body") or "")[:1500]
-                labels = [str(lbl.get("name") or "").lower() for lbl in item.get("labels", [])]
+                labels = [
+                    str(lbl.get("name") or "").lower() for lbl in item.get("labels", [])
+                ]
                 repo_url = str(item.get("repository_url") or "")
-                repo_name = "/".join(repo_url.split("/")[-2:]) if repo_url else "GitHub Repo"
+                repo_name = (
+                    "/".join(repo_url.split("/")[-2:]) if repo_url else "GitHub Repo"
+                )
 
-                # Abaikan repo aggregator/honeypot atau issue yang sudah dibanjiri spam bot (> 15 komentar)
-                if any(bad in repo_name.lower() for bad in ("bounty-plaza", "bountyscout", "bounty-hunter")):
+                if any(
+                    bad in repo_name.lower()
+                    for bad in ("bounty-plaza", "bountyscout", "bounty-hunter")
+                ):
                     continue
                 if int(item.get("comments") or 0) > 15:
                     continue
-                if re.search(r"\banswer\s+the\s+\d+\s+linked\s+questions?\b", title, re.IGNORECASE):
+                if re.search(
+                    r"\banswer\s+the\s+\d+\s+linked\s+questions?\b",
+                    title,
+                    re.IGNORECASE,
+                ):
                     continue
 
-                # Wajib ada label bounty DAN bukti nominal USD/EUR/stablecoin >= $20 (menghindari token aneh seperti JNZ)
+                # Cek label bounty DAN bukti nominal USD/EUR/stablecoin >= $25 di judul, labels, atau isi
                 has_bounty_label = any("bounty" in lbl or "$" in lbl for lbl in labels)
-                has_bounty_proof = bool(BOUNTY_PROOF_REGEX.search(f"{title}\n{body}"))
+                has_bounty_proof = bool(
+                    BOUNTY_PROOF_REGEX.search(f"{title}\n{' '.join(labels)}\n{body}")
+                )
                 if not (has_bounty_label and has_bounty_proof):
                     continue
 
@@ -1141,7 +1298,7 @@ def fetch_github_bounties_and_gigs() -> list:
                             "title": f"[{repo_name}] {title}",
                             "company": repo_name.split("/")[0],
                             "url": item_url,
-                            "date": str(item.get("created_at") or "")[:10],
+                            "date": date_str,
                             "matches": matched,
                             "description": body or title,
                         })
@@ -1151,6 +1308,23 @@ def fetch_github_bounties_and_gigs() -> list:
 
     print(f"[*] GitHub Verified Bounty valid: {len(jobs)} listing")
     return jobs
+
+
+def source_priority_score(job: dict) -> int:
+    """Prioritaskan klien langsung freelance/part-time di atas job board kontrak umum."""
+    src = job.get("source", "").lower()
+    if src == "hn seeking freelancer":
+        return 4
+    if any(
+        s in src
+        for s in ("reddit r/forhire", "reddit r/freelance_forhire", "reddit r/hiring")
+    ):
+        return 4
+    if "reddit r/" in src or "github verified bounty" in src:
+        return 3
+    if any(k in src for k in ("part-time", "part time", "freelance")):
+        return 2
+    return 1
 
 
 _CACHED_MODELS = None
@@ -1170,7 +1344,12 @@ def get_candidate_models(client) -> list:
     try:
         active_models = [m.name.replace("models/", "") for m in client.models.list()]
         for m in active_models:
-            if "gemini" in m and "embedding" not in m and m not in candidate_models:
+            ml = m.lower()
+            if (
+                "gemini" in ml
+                and not any(bad in ml for bad in NON_TEXT_MODEL_KEYWORDS)
+                and m not in candidate_models
+            ):
                 candidate_models.append(m)
     except Exception:
         pass
@@ -1185,17 +1364,24 @@ def generate_with_fallback(
     temperature: float = 0.3,
     retries_per_model: int = 3,
     initial_delay: int = 4,
+    json_mode: bool = False,
 ) -> str:
-    """Memanggil Gemini API dengan prioritas model aktif terbaru."""
+    """Memanggil Gemini API dengan prioritas model teks aktif terbaru."""
     candidate_models = get_candidate_models(client)
 
-    config = types.GenerateContentConfig(
-        temperature=temperature,
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-    )
-
     for model_name in candidate_models:
+        use_json_mime = json_mode
         for attempt in range(1, retries_per_model + 1):
+            cfg_kwargs = {
+                "temperature": temperature,
+                "automatic_function_calling": types.AutomaticFunctionCallingConfig(
+                    disable=True
+                ),
+            }
+            if use_json_mime:
+                cfg_kwargs["response_mime_type"] = "application/json"
+
+            config = types.GenerateContentConfig(**cfg_kwargs)
             try:
                 response = client.models.generate_content(
                     model=model_name, contents=prompt, config=config
@@ -1203,9 +1389,12 @@ def generate_with_fallback(
                 if response.text:
                     return response.text.strip()
             except Exception as e:
-                err_msg = str(e)
+                err_msg = str(e).lower()
+                if use_json_mime and ("mime" in err_msg or "json" in err_msg):
+                    use_json_mime = False
+                    continue
                 if any(
-                    k in err_msg.lower()
+                    k in err_msg
                     for k in ["not found", "404", "deprecated", "limit: 0", "unsupported"]
                 ):
                     break
@@ -1214,8 +1403,8 @@ def generate_with_fallback(
     raise Exception("Seluruh kandidat model Gemini gagal merespons.")
 
 
-def agent_quality_control(client, job: dict) -> dict:
-    """Karyawan 1 (QC Gatekeeper): Menilai kelayakan semua proyek freelance/part-time berbayar & menolak honeypot/scam."""
+def agent_quality_control(client, job: dict) -> dict | None:
+    """Karyawan 1 (QC Gatekeeper): Mengembalikan None jika gagal parse/API agar tidak hilang permanen."""
     prompt = f"""
 You are a strict QC Manager for a Senior Cloud, DevOps & Backend/Automation Side-Gig Sniper pipeline.
 The candidate holds a daytime full-time role (GMT+7 / Jakarta) and wants ANY legitimate PAID freelance, part-time, retainer, B2B contract, private client project, or verified cash/crypto bounty gig (NOT limited to open-source; private startup/business paid projects are strongly welcome, as long as they are NOT full-time jobs and NOT scams).
@@ -1235,14 +1424,14 @@ Hard Rejection Rules (MUST score 1-3 and approved: false):
 - Any full-time role (40 hrs/week, permanent employee, Staff/Principal/Lead full-time position).
 - Work proxy scams or identity-sharing schemes (e.g., anonymous Reddit accounts offering $50-$100+/hr for generic consulting without naming a verifiable company, website, or official business contact).
 - Deleted, empty, or vague posts lacking concrete technical scope and verifiable client identity.
-- Regular open-source GitHub issues in genuine software repos that do NOT explicitly mention a real cash/crypto bounty amount (>= $25) or a single official bounty platform (Algora, Polar, Opire, IssueHunt).
+- Regular open-source GitHub issues in genuine software repos that do NOT explicitly mention a real cash/crypto bounty amount (>= ${MIN_BOUNTY_USD}) or a single official bounty platform (Algora, Polar, Opire, IssueHunt).
 - Postings from job seekers ("Seeking...", "For hire", "Looking for a role").
-- Unpaid, volunteer, internship, equity-only, revenue-share, deferred payment, $0 bounties, or trivial rewards (< $25 USD or store/site credits).
+- Unpaid, volunteer, internship, equity-only, revenue-share, deferred payment, $0 bounties, or trivial rewards (< ${MIN_BOUNTY_USD} USD or store/site credits).
 - Link-farm/aggregator post, talent agency ad, hidden country restrictions (US/EU/UK only), or requires BYOK paid subscriptions.
 
 Scoring Criteria (1-10):
 - Give 8-10 IF:
-  1) Clearly a legitimate, verifiable private client, startup, or real software project offering PAID freelance, part-time, hourly, fixed-price project, retainer, or verified bounty (>= $25) safe alongside a daytime full-time job (<= 20 hrs/week or async/milestone-based).
+  1) Clearly a legitimate, verifiable private client, startup, or real software project offering PAID freelance, part-time, hourly, fixed-price project, retainer, or verified bounty (>= ${MIN_BOUNTY_USD}) safe alongside a daytime full-time job (<= 20 hrs/week or async/milestone-based).
   2) Globally remote-friendly (open to APAC/Indonesia, async-first).
   3) Does NOT require paying out-of-pocket for AI subscriptions/API keys (no BYOK).
   4) Clear technical scope matching Cloud/K8s/Terraform/CI-CD/Linux/SRE/Backend/Python/Automation/Data pipelines.
@@ -1253,26 +1442,46 @@ Output STRICTLY valid JSON without markdown blocks:
 {{"score": 8, "reason": "Alasan singkat dalam bahasa Indonesia (sebutkan kredibilitas klien, estimasi fleksibilitas waktu & kejelasan bayaran)", "approved": true}}
 """
     try:
-        raw_res = generate_with_fallback(client, prompt, temperature=0.1)
-        clean_json = raw_res.replace("```json", "").replace("```", "").strip()
-        return json.loads(clean_json)
+        raw_res = generate_with_fallback(
+            client, prompt, temperature=0.1, json_mode=True
+        )
+        cleaned = raw_res.replace("```json", "").replace("```", "").strip()
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not match:
+            raise ValueError("Objek JSON tidak ditemukan di respons AI")
+        parsed = json.loads(match.group(0))
+        return {
+            "score": int(round(float(parsed.get("score", 0)))),
+            "reason": str(parsed.get("reason", "-")).strip(),
+            "approved": bool(parsed.get("approved", False)),
+        }
     except Exception as e:
-        print(f"[!] Warning QC parse gagal ({e}), fallback skor 5.")
-        return {"score": 5, "reason": "Fallback QC parse", "approved": False}
+        print(f"[!] Warning QC gagal diparse ({e}), akan dicoba ulang pada run berikutnya.")
+        return None
+
+
+def strip_markdown_noise(text: str) -> str:
+    """Bersihkan simbol markdown bold/italic/backtick yang bocor di plain text Telegram."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    return text.strip()
 
 
 def agent_solutions_architect(client, job: dict) -> str:
-    """Karyawan 2 (Solutions Architect): Meracik pitch async / side-gig B2B hanya untuk listing lolos QC."""
+    """Karyawan 2 (Solutions Architect): Meracik pitch plain-text siap copas untuk listing lolos QC."""
     is_bounty = "bounty" in job.get("source", "").lower()
     engagement_instruction = (
         "3. Frame your message as a concise GitHub bounty claim / implementation plan (ready to deliver asynchronously via PR with clean tests)."
         if is_bounty
-        else "3. Explicitly frame your availability as an **async, milestone-based, or fractional specialist (10–15 hrs/week)** so expectations are clear from day one."
+        else "3. Explicitly frame your availability as an async, milestone-based, or fractional specialist (10–15 hrs/week) so expectations are clear from day one."
     )
 
     prompt = f"""
-You are Riyan Khamdani, a Senior Cloud, DevOps/SRE & Backend Automation Engineer (experienced in Kubernetes, OpenShift, Terraform, AWS/Azure/GCP, CI/CD, Python/API automation, and AI/Data infra).
-Write a sharp, direct B2B async/fractional freelance pitch for this opportunity:
+You are Riyan Khamdani, a Cloud, DevOps/SRE & Backend Automation Engineer (experienced in Kubernetes, OpenShift, Terraform, AWS/Azure/GCP, CI/CD, Python/API automation, security ops, and AI/Data infra).
+Optional portfolio proof point (mention briefly in ONE short phrase ONLY if relevant to security, DevSecOps, CVE triage, automation, Python, or AI workflows): VulnRadar (vulnradar-ai.streamlit.app), an AI-powered autonomous vulnerability triage agent.
+
+Write a sharp, direct B2B async/freelance/part-time pitch for this opportunity:
 
 Source: {job['source']}
 Client/Company: {job['company']}
@@ -1283,21 +1492,23 @@ Details:
 
 Rules:
 1. NO robotic AI fluff (strictly avoid "Dear hiring manager", "I hope this finds you well", "I am excited to apply", "thrilled").
-2. Keep it under 95 words in natural, confident English.
+2. Keep it under 100 words in natural, confident English.
 {engagement_instruction}
-4. Include 3 concrete technical "micro-audit / execution" bullets tailored specifically to their stack or pain points mentioned in the details.
-5. End with a low-friction async call to action (e.g., offering a quick async architecture audit or brief sync).
-6. Output ONLY the pitch text, nothing else.
+4. Include 3 concrete technical "micro-audit / execution" bullets tailored specifically to their stack or pain points mentioned in the details (use plain "- " dashes).
+5. End with a low-friction async call to action (e.g., offering a quick async architecture audit or brief review).
+6. Output PLAIN TEXT ONLY — NO markdown bold (**), NO italics (*), NO code backticks, nothing else.
 """
-    return generate_with_fallback(client, prompt, temperature=0.4)
+    raw_pitch = generate_with_fallback(client, prompt, temperature=0.4)
+    return strip_markdown_noise(raw_pitch)
 
 
 def main():
     seen_urls = load_seen_urls()
+    seen_set = set(seen_urls)
     print(f"[*] Total history seen URLs: {len(seen_urls)}")
 
     all_jobs = []
-    # Sumber prioritas tinggi khusus klien freelance langsung, proyek berbayar, & verified bounty
+    # Sumber prioritas tinggi khusus klien freelance langsung, part-time, & verified bounty
     all_jobs.extend(fetch_reddit_hiring_gigs())
     all_jobs.extend(fetch_hn_freelance_gigs())
     all_jobs.extend(fetch_himalayas_contracts())
@@ -1314,14 +1525,24 @@ def main():
     batch_urls = set()
     for job in all_jobs:
         u = job.get("url", "")
-        if u and u not in seen_urls and u not in batch_urls:
+        if u and u not in seen_set and u not in batch_urls:
             batch_urls.add(u)
             unique_new_jobs.append(job)
 
-    # Prioritaskan proyek yang eksplisit menyebut async / part-time / project-based / hourly / advisory
+    # Prioritaskan klien langsung freelance/part-time -> sinyal part-time/freelance -> sinyal async
     unique_new_jobs.sort(
-        key=lambda j: bool(
-            ASYNC_PRIORITY_REGEX.search(f"{j['title']} {j.get('description', '')}")
+        key=lambda j: (
+            source_priority_score(j),
+            bool(
+                FREELANCE_PARTTIME_REGEX.search(
+                    f"{j['source']} {j['title']} {j.get('description', '')}"
+                )
+            ),
+            bool(
+                ASYNC_PRIORITY_REGEX.search(
+                    f"{j['title']} {j.get('description', '')}"
+                )
+            ),
         ),
         reverse=True,
     )
@@ -1331,10 +1552,10 @@ def main():
     )
 
     if not unique_new_jobs:
-        print("[!] Tidak ada proyek side-gig aman hari ini. Bot standby.")
+        print("[!] Tidak ada proyek freelance/part-time aman hari ini. Bot standby.")
         return
 
-    candidates = unique_new_jobs[:12]
+    candidates = unique_new_jobs[:MAX_EVAL_PER_RUN]
 
     if not GEMINI_API_KEY:
         print("[!] GEMINI_API_KEY belum diset. Mengirim mode radar standar...")
@@ -1342,27 +1563,31 @@ def main():
             "<b>⚡ SIDE-GIG SNIPER RADAR (NO-AI FALLBACK)</b>\n====================================\n\n"
         ]
         for idx, job in enumerate(candidates, 1):
+            safe_url = html.escape(job["url"], quote=True)
             blocks.append(
-                f"<b>{idx}. {html.escape(job['title'])}</b>\n🔗 <a href='{job['url']}'>Apply</a>\n\n"
+                f"<b>{idx}. {html.escape(job['title'])}</b>\n🔗 <a href='{safe_url}'>Apply</a>\n\n"
             )
         if send_telegram_messages(blocks):
-            for job in candidates:
-                seen_urls.add(job["url"])
+            seen_urls.extend(
+                [j["url"] for j in candidates if j["url"] not in seen_set]
+            )
             save_seen_urls(seen_urls)
         return
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     approved_gigs = []
-    evaluated_urls = set()
+    evaluated_urls = []
 
     for job in candidates:
         print(f"[*] AI mengevaluasi QC: {job['title'][:60]}...")
         try:
             qc = agent_quality_control(client, job)
+            if qc is None:
+                continue  # Jangan ditandai seen agar dicoba ulang di run berikutnya
+
             score = qc.get("score", 0)
             reason = qc.get("reason", "-")
             print(f"    -> QC Skor: {score}/10 | {reason}")
-            evaluated_urls.add(job["url"])
 
             if score >= MIN_QC_SCORE and qc.get("approved", False):
                 print("    -> Lolos QC! Meracik async pitch...")
@@ -1372,26 +1597,43 @@ def main():
                 job["qc_reason"] = reason
                 approved_gigs.append(job)
 
+            evaluated_urls.append(job["url"])
             time.sleep(1.5)
         except Exception as e:
-            print(f"[-] Gagal memproses kandidat via AI: {e}")
+            print(f"[-] Gagal memproses kandidat via AI (akan dicoba ulang): {e}")
 
     if not approved_gigs:
-        seen_urls.update(evaluated_urls)
-        save_seen_urls(seen_urls)
+        if evaluated_urls:
+            seen_urls.extend([u for u in evaluated_urls if u not in seen_set])
+            save_seen_urls(seen_urls)
         print(
-            f"🛑 Tidak ada prospek side-gig yang lolos QC (skor >= {MIN_QC_SCORE}) hari ini. Telegram tidak di-spam."
+            f"🛑 Tidak ada prospek freelance/part-time lolos QC (skor >= {MIN_QC_SCORE}) hari ini. Telegram tidak di-spam."
         )
         return
 
     blocks = [
-        "<b>🎯 ASYNC SIDE-GIG BRIEFING (QC APPROVED)</b>\n"
+        "<b>🎯 FREELANCE &amp; PART-TIME BRIEFING (QC APPROVED)</b>\n"
         f"<i>Aman untuk full-time • Skor ≥ {MIN_QC_SCORE} • Pitch siap copas</i>\n"
         "====================================\n\n"
     ]
 
     for idx, job in enumerate(approved_gigs, 1):
         tags_formatted = " | ".join(job["matches"])
+        safe_url = html.escape(job["url"], quote=True)
+        link_line = f"🔗 <a href='{safe_url}'>Direct Apply / Contact</a>"
+
+        # Jika link masih mengarah ke paywall RemoteOK, tambahkan tombol pencarian karier langsung
+        if "remoteok.com" in job["url"].lower():
+            search_q = requests.utils.quote(
+                f"{job['company']} {job['title']} careers"
+            )
+            direct_search_url = html.escape(
+                f"https://www.google.com/search?q={search_q}", quote=True
+            )
+            link_line += (
+                f" | <a href='{direct_search_url}'>Bypass Paywall (Direct Search)</a>"
+            )
+
         blocks.append(
             f"<b>{idx}. [{job['ai_score']}/10] {html.escape(job['title'])}</b>\n"
             f"🏢 <b>Client:</b> {html.escape(job['company'])} | <b>Via:</b> {html.escape(job['source'])}\n"
@@ -1399,15 +1641,19 @@ def main():
             f"🛡️ <b>QC Note:</b> <i>{html.escape(job['qc_reason'])}</i>\n\n"
             f"📋 <b>Async Pitch Siap Copas:</b>\n"
             f"<blockquote>{html.escape(job['ai_pitch'])}</blockquote>\n"
-            f"🔗 <a href='{job['url']}'>Direct Apply / Contact</a>\n\n"
+            f"{link_line}\n\n"
         )
 
     if send_telegram_messages(blocks):
-        seen_urls.update(evaluated_urls)
+        seen_urls.extend([u for u in evaluated_urls if u not in seen_set])
         save_seen_urls(seen_urls)
-        print(f"[✓] Berhasil mengirim {len(approved_gigs)} prospek side-gig ke Telegram.")
+        print(
+            f"[✓] Berhasil mengirim {len(approved_gigs)} prospek freelance/part-time ke Telegram."
+        )
     else:
-        print("[!] Gagal mengirim ke Telegram; seen_urls.json tidak diperbarui agar dicoba ulang.")
+        print(
+            "[!] Gagal mengirim ke Telegram; seen_urls.json tidak diperbarui agar dicoba ulang."
+        )
 
 
 if __name__ == "__main__":
